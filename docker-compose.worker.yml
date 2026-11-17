@@ -12,7 +12,7 @@ services:
       retries: 10
 
   backend:
-    image: ghcr.io/cbomkit/cbomkit/backend:latest
+    image: ghcr.io/cbomkit/cbomkit:latest
     depends_on:
       postgres:
         condition: service_healthy
