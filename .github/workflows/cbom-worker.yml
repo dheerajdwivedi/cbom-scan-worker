@@ -1,0 +1,112 @@
+name: CBOMkit Scan Queue Worker
+
+on:
+  repository_dispatch:
+    types: [scan_queued]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: 'Manual test repository URL (e.g. https://github.com/google/tink)'
+        required: false
+      branch:
+        description: 'Branch name'
+        default: 'main'
+        required: false
+
+jobs:
+  run-cbom-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout worker repo
+        uses: actions/checkout@v4
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Start Postgres and CBOMkit Backend
+        run: |
+          docker compose -f docker-compose.worker.yml up -d
+          echo "Waiting for CBOMkit Quarkus API on port 8081..."
+          timeout 90 bash -c 'until curl -sf http://localhost:8081/api/v1/cbom/last/1 > /dev/null; do sleep 3; done'
+
+      - name: Fetch pending scan, execute via CBOMkit, and submit report
+        env:
+          CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
+          CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+          DISPATCH_REPO_URL: ${{ github.event.client_payload.repo_url || inputs.repo_url }}
+          DISPATCH_BRANCH: ${{ github.event.client_payload.branch || inputs.branch || 'main' }}
+          DISPATCH_SCAN_ID: ${{ github.event.client_payload.scan_id }}
+        run: |
+          pip install -q requests websocket-client
+          python3 - << 'EOF'
+          import json, os, requests, websocket
+
+          server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
+          headers = {"Authorization": f"Bearer {os.environ['CBOM_WORKER_TOKEN']}"}
+
+          repo_url = os.environ.get("DISPATCH_REPO_URL")
+          branch = os.environ.get("DISPATCH_BRANCH") or "main"
+          scan_id = os.environ.get("DISPATCH_SCAN_ID")
+
+          if not repo_url:
+              q_resp = requests.get(f"{server_url}/api/queue/next", headers=headers, timeout=15)
+              if q_resp.status_code == 204 or not q_resp.text.strip():
+                  print("Queue empty. Exiting.")
+                  exit(0)
+              job = q_resp.json()
+              repo_url = job["repo_url"]
+              branch = job.get("branch", "main")
+              scan_id = job["scan_id"]
+
+          print(f"Scanning {repo_url} (branch: {branch}, scan_id: {scan_id})")
+
+          ws = websocket.create_connection("ws://localhost:8081/api/v1/scan", timeout=600)
+          ws.send(json.dumps({"gitUrl": repo_url, "branch": branch}))
+
+          cbom_report = None
+          while True:
+              raw_msg = ws.recv()
+              if not raw_msg:
+                  break
+              msg = json.loads(raw_msg)
+              if msg.get("bomFormat") == "CycloneDX" or "cbom" in msg:
+                  cbom_report = msg.get("cbom", msg)
+              if msg.get("status") in ("FINISHED", "COMPLETED", "ERROR", "FAILED"):
+                  if msg.get("status") in ("ERROR", "FAILED"):
+                      raise RuntimeError(f"CBOMkit scan failed: {msg}")
+                  break
+          ws.close()
+
+          if not cbom_report:
+              latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
+              cbom_report = latest[0]["bom"] if latest else None
+
+          if not cbom_report:
+              raise RuntimeError("No CycloneDX CBOM report generated.")
+
+          if scan_id:
+              submit_resp = requests.post(
+                  f"{server_url}/api/scans/{scan_id}/complete",
+                  json={
+                      "scan_id": scan_id,
+                      "repo_url": repo_url,
+                      "branch": branch,
+                      "cbom": cbom_report
+                  },
+                  headers=headers,
+                  timeout=30
+              )
+              submit_resp.raise_for_status()
+              print(f"Successfully submitted CBOM report for scan {scan_id}.")
+          else:
+              print("Manual test run complete. CBOM generated successfully:")
+              print(json.dumps(cbom_report)[:500])
+          EOF
+
+      - name: Tear down containers
+        if: always()
+        run: docker compose -f docker-compose.worker.yml down -v
