@@ -6,14 +6,6 @@ on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
-    inputs:
-      repo_url:
-        description: 'Manual test repository URL (e.g. url?id=58)'
-        required: false
-      branch:
-        description: 'Branch name'
-        default: 'main'
-        required: false
 
 jobs:
   run-cbom-scan:
@@ -40,80 +32,76 @@ jobs:
           echo "Waiting for CBOMkit Quarkus API on port 8081..."
           timeout 90 bash -c 'until curl -sf http://localhost:8081/api/v1/cbom/last/1 > /dev/null; do sleep 3; done'
 
-      - name: Fetch pending scan, execute via CBOMkit, and submit report
+      - name: Fetch pending scan from cbom.in queue, execute via CBOMkit, and submit report
         env:
           CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
           CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
-          DISPATCH_REPO_URL: ${{ github.event.client_payload.repo_url || inputs.repo_url }}
-          DISPATCH_BRANCH: ${{ github.event.client_payload.branch || inputs.branch || 'main' }}
-          DISPATCH_SCAN_ID: ${{ github.event.client_payload.scan_id }}
         run: |
           pip install -q requests websocket-client
+          docker exec cbom-scan-worker-backend-1 sh -c "grep -rn 'api/v1' /deployments/ 2>/dev/null || true"
+          curl -s http://localhost:8081/q/openapi?format=json | python3 -c "import sys,json; print('OpenAPI paths:', list(json.load(sys.stdin).get('paths', {}).keys()))"
+
           python3 - << 'EOF'
           import json, os, uuid, requests, websocket
 
           server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
           headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
 
-          repo_url = os.environ.get("DISPATCH_REPO_URL")
-          branch = os.environ.get("DISPATCH_BRANCH") or "main"
-          scan_id = os.environ.get("DISPATCH_SCAN_ID")
+          # 1. Fetch next pending scan from cbom.in queue
+          q_resp = requests.get(f"{server_url}/api/queue/next", headers=headers, timeout=15)
+          print(f"Queue response ({q_resp.status_code}): {q_resp.text[:300]}")
+          if q_resp.status_code == 204 or not q_resp.text.strip():
+              print("Queue empty. Exiting.")
+              exit(0)
+          q_resp.raise_for_status()
+
+          job = q_resp.json()
+          repo_url = job.get("repo_url") or job.get("repoUrl") or job.get("url")
+          branch = job.get("branch") or "main"
+          scan_id = job.get("scan_id") or job.get("scanId") or job.get("id")
 
           if not repo_url:
-              q_resp = requests.get(f"{server_url}/api/queue/next", headers=headers, timeout=15)
-              if q_resp.status_code == 204 or not q_resp.text.strip():
-                  print("Queue empty. Exiting.")
-                  exit(0)
-              job = q_resp.json()
-              repo_url = job["repo_url"]
-              branch = job.get("branch", "main")
-              scan_id = job["scan_id"]
+              raise RuntimeError(f"Queue item missing repo_url: {job}")
 
-          print(f"Scanning {repo_url} (branch: {branch}, scan_id: {scan_id})")
+          print(f"Picked up queued scan: {repo_url} (branch: {branch}, scan_id: {scan_id})")
+
+          # 2. Connect to CBOMkit scan endpoint
+          client_id = str(uuid.uuid4())
+          ws_candidates = [
+              f"ws://localhost:8081/api/v1/scan?clientId={client_id}",
+              f"ws://localhost:8081/api/v1/scan/{client_id}/ws",
+              f"ws://localhost:8081/ws/v1/scan/{client_id}",
+              f"ws://localhost:8081/api/scan/{client_id}",
+              f"ws://localhost:8081/api/v1/scan",
+          ]
 
           cbom_report = None
-          rest_resp = requests.post(
-              "http://localhost:8081/api/v1/scan",
-              json={"gitUrl": repo_url, "branch": branch},
-              timeout=600
-          )
+          ws = None
+          for url in ws_candidates:
+              try:
+                  ws = websocket.create_connection(url, timeout=600)
+                  print(f"Connected to CBOMkit WebSocket: {url}")
+                  break
+              except Exception as e:
+                  print(f"Tried {url} -> {e}")
 
-          if rest_resp.status_code in (200, 201):
-              cbom_report = rest_resp.json()
-          else:
-              client_id = str(uuid.uuid4())
-              ws_urls = [
-                  f"ws://localhost:8081/api/v1/scan/{client_id}",
-                  f"ws://localhost:8081/ws/scan/{client_id}",
-                  "ws://localhost:8081/ws/scan"
-              ]
-              ws = None
-              for url in ws_urls:
-                  try:
-                      ws = websocket.create_connection(url, timeout=600)
-                      print(f"Connected to CBOMkit WebSocket: {url}")
-                      break
-                  except Exception as e:
-                      print(f"Tried {url} -> {e}")
+          if not ws:
+              raise RuntimeError("Could not connect to CBOMkit WebSocket. Check 'OpenAPI paths' printed above.")
 
-              if not ws:
-                  spec = requests.get("http://localhost:8081/q/openapi?format=json", timeout=10).text
-                  raise RuntimeError(f"Could not connect to scan endpoint. OpenAPI spec: {spec[:1500]}")
-
-              ws.send(json.dumps({"gitUrl": repo_url, "branch": branch}))
-              while True:
-                  raw_msg = ws.recv()
-                  if not raw_msg:
-                      break
-                  msg = json.loads(raw_msg)
-                  print("CBOMkit event:", str(msg)[:200])
-                  if msg.get("bomFormat") == "CycloneDX" or "cbom" in msg:
-                      cbom_report = msg.get("cbom", msg)
-                  if msg.get("status") in ("FINISHED", "COMPLETED", "ERROR", "FAILED") or msg.get("type") == "FINISHED":
-                      if msg.get("status") in ("ERROR", "FAILED"):
-                          raise RuntimeError(f"CBOMkit scan failed: {msg}")
-                      break
-              ws.close()
+          ws.send(json.dumps({"gitUrl": repo_url, "branch": branch}))
+          while True:
+              raw_msg = ws.recv()
+              if not raw_msg:
+                  break
+              msg = json.loads(raw_msg)
+              print("CBOMkit event:", str(msg)[:250])
+              if msg.get("bomFormat") == "CycloneDX" or "cbom" in msg:
+                  cbom_report = msg.get("cbom", msg)
+              if msg.get("status") in ("FINISHED", "COMPLETED", "ERROR", "FAILED") or msg.get("type") == "FINISHED":
+                  if msg.get("status") in ("ERROR", "FAILED"):
+                      raise RuntimeError(f"CBOMkit scan failed: {msg}")
+                  break
+          ws.close()
 
           if not cbom_report:
               latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
@@ -122,23 +110,20 @@ jobs:
           if not cbom_report:
               raise RuntimeError("No CycloneDX CBOM report generated.")
 
-          if scan_id:
-              submit_resp = requests.post(
-                  f"{server_url}/api/scans/{scan_id}/complete",
-                  json={
-                      "scan_id": scan_id,
-                      "repo_url": repo_url,
-                      "branch": branch,
-                      "cbom": cbom_report
-                  },
-                  headers=headers,
-                  timeout=30
-              )
-              submit_resp.raise_for_status()
-              print(f"Successfully submitted CBOM report for scan {scan_id}.")
-          else:
-              print("Manual test run complete. CBOM generated successfully:")
-              print(json.dumps(cbom_report)[:500])
+          # 3. Submit report back to cbom.in
+          submit_resp = requests.post(
+              f"{server_url}/api/scans/{scan_id}/complete",
+              json={
+                  "scan_id": scan_id,
+                  "repo_url": repo_url,
+                  "branch": branch,
+                  "cbom": cbom_report
+              },
+              headers=headers,
+              timeout=30
+          )
+          submit_resp.raise_for_status()
+          print(f"Successfully submitted CBOM report for scan {scan_id}.")
           EOF
 
       - name: Tear down containers
