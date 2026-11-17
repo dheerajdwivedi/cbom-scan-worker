@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       repo_url:
-        description: 'Manual test repository URL (e.g. https://github.com/google/tink)'
+        description: 'Manual test repository URL (e.g. url?id=58)'
         required: false
       branch:
         description: 'Branch name'
@@ -50,7 +50,7 @@ jobs:
         run: |
           pip install -q requests websocket-client
           python3 - << 'EOF'
-          import json, os, requests, websocket
+          import json, os, uuid, requests, websocket
 
           server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
           headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
@@ -71,22 +71,49 @@ jobs:
 
           print(f"Scanning {repo_url} (branch: {branch}, scan_id: {scan_id})")
 
-          ws = websocket.create_connection("ws://localhost:8081/api/v1/scan", timeout=600)
-          ws.send(json.dumps({"gitUrl": repo_url, "branch": branch}))
-
           cbom_report = None
-          while True:
-              raw_msg = ws.recv()
-              if not raw_msg:
-                  break
-              msg = json.loads(raw_msg)
-              if msg.get("bomFormat") == "CycloneDX" or "cbom" in msg:
-                  cbom_report = msg.get("cbom", msg)
-              if msg.get("status") in ("FINISHED", "COMPLETED", "ERROR", "FAILED"):
-                  if msg.get("status") in ("ERROR", "FAILED"):
-                      raise RuntimeError(f"CBOMkit scan failed: {msg}")
-                  break
-          ws.close()
+          rest_resp = requests.post(
+              "http://localhost:8081/api/v1/scan",
+              json={"gitUrl": repo_url, "branch": branch},
+              timeout=600
+          )
+
+          if rest_resp.status_code in (200, 201):
+              cbom_report = rest_resp.json()
+          else:
+              client_id = str(uuid.uuid4())
+              ws_urls = [
+                  f"ws://localhost:8081/api/v1/scan/{client_id}",
+                  f"ws://localhost:8081/ws/scan/{client_id}",
+                  "ws://localhost:8081/ws/scan"
+              ]
+              ws = None
+              for url in ws_urls:
+                  try:
+                      ws = websocket.create_connection(url, timeout=600)
+                      print(f"Connected to CBOMkit WebSocket: {url}")
+                      break
+                  except Exception as e:
+                      print(f"Tried {url} -> {e}")
+
+              if not ws:
+                  spec = requests.get("http://localhost:8081/q/openapi?format=json", timeout=10).text
+                  raise RuntimeError(f"Could not connect to scan endpoint. OpenAPI spec: {spec[:1500]}")
+
+              ws.send(json.dumps({"gitUrl": repo_url, "branch": branch}))
+              while True:
+                  raw_msg = ws.recv()
+                  if not raw_msg:
+                      break
+                  msg = json.loads(raw_msg)
+                  print("CBOMkit event:", str(msg)[:200])
+                  if msg.get("bomFormat") == "CycloneDX" or "cbom" in msg:
+                      cbom_report = msg.get("cbom", msg)
+                  if msg.get("status") in ("FINISHED", "COMPLETED", "ERROR", "FAILED") or msg.get("type") == "FINISHED":
+                      if msg.get("status") in ("ERROR", "FAILED"):
+                          raise RuntimeError(f"CBOMkit scan failed: {msg}")
+                      break
+              ws.close()
 
           if not cbom_report:
               latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
