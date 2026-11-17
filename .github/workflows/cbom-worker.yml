@@ -64,7 +64,6 @@ jobs:
           processed_count = 0
 
           while True:
-              # Stop cleanly before GitHub's 60m job timeout (at 50m) so next scheduled/dispatched run continues safely
               if time.time() - start_time > 50 * 60:
                   log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly so next run continues.")
                   break
@@ -143,12 +142,14 @@ jobs:
               submit_resp = requests.post(
                   f"{server_url}/api/scan/{scan_id}/upload-cbom",
                   json={
-                      "cbom": cbom_report,
-                      "branch": branch
+                      "cbomJson": cbom_report,
+                      "fileName": f"{scan_id}.json"
                   },
                   headers=headers,
                   timeout=30
               )
+              if not submit_resp.ok:
+                  log(f"Upload failed (HTTP {submit_resp.status_code}): {submit_resp.text[:500]}")
               submit_resp.raise_for_status()
               processed_count += 1
               log(f"submitted successfully (HTTP {submit_resp.status_code})! pickup next repo...")
