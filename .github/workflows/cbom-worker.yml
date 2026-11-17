@@ -46,7 +46,7 @@ jobs:
           import json, os, requests, websocket
 
           server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
-          headers = {"Authorization": f"Bearer {os.environ['CBOM_WORKER_TOKEN']}"}
+          headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
 
           repo_url = os.environ.get("DISPATCH_REPO_URL")
           branch = os.environ.get("DISPATCH_BRANCH") or "main"
