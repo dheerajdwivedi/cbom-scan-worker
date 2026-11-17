@@ -10,6 +10,7 @@ on:
 jobs:
   process-queue:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,95 +32,131 @@ jobs:
           docker compose -f docker-compose.worker.yml up -d
           echo "Waiting for CBOMkit Quarkus API on port 8081..."
           timeout 90 bash -c 'until curl -sf http://localhost:8081/api/v1/cbom/last/1 > /dev/null; do sleep 3; done'
+          echo "CBOMkit backend is healthy and ready."
 
-      - name: Process scan queue
+      - name: Process scan queue until empty
         env:
           CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
           CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
         run: |
           pip install -q requests
-          python3 - << 'EOF'
-          import json, os, time, urllib.parse, requests
+          python3 -u - << 'EOF'
+          import json, os, subprocess, time, urllib.parse, requests
+
+          def log(msg):
+              print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def tail_backend_logs(lines=10):
+              try:
+                  out = subprocess.check_output(
+                      ["docker", "logs", "--tail", str(lines), "cbom-scan-worker-backend-1"],
+                      stderr=subprocess.STDOUT,
+                      text=True
+                  )
+                  for line in out.strip().splitlines():
+                      print(f"  [cbomkit] {line}", flush=True)
+              except Exception as e:
+                  log(f"Could not read backend logs: {e}")
 
           server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
           headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
+          start_time = time.time()
+          processed_count = 0
 
-          # 1. Claim next pending scan from cbom.in queue
-          q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=15)
-          print(f"Pickup response ({q_resp.status_code}): {q_resp.text[:300]}")
-          if q_resp.status_code in (204, 404) or not q_resp.text.strip():
-              print("Queue empty. Exiting.")
-              exit(0)
-          q_resp.raise_for_status()
-
-          payload = q_resp.json()
-          job = payload.get("scan") or payload.get("job") or payload
-          repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
-          branch = job.get("branch") or "main"
-          scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
-          gh_token = job.get("githubToken") or ""
-
-          if not repo_url or not scan_id:
-              print(f"No actionable scan in pickup response: {payload}")
-              exit(0)
-
-          print(f"Claimed queued scan {scan_id}: {repo_url} (branch: {branch})")
-
-          # Snapshot existing latest CBOM ID so we know when a new one lands
-          before = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
-          before_str = json.dumps(before)
-
-          # 2. Trigger async scan via CBOMkit REST API (returns 202 Accepted)
-          scan_body = {"scanUrl": repo_url, "branch": branch}
-          if gh_token:
-              scan_body["credentials"] = {"token": gh_token}
-
-          scan_resp = requests.post(
-              "http://localhost:8081/api/v1/scan",
-              json=scan_body,
-              timeout=60
-          )
-          print(f"CBOMkit scan status ({scan_resp.status_code}), headers: {dict(scan_resp.headers)}")
-          scan_resp.raise_for_status()
-
-          # 3. Poll until CBOMkit finishes generating the CBOM (up to 10 mins)
-          cbom_report = None
-          project_id = repo_url.replace("https://", "").replace("http://", "").rstrip("/")
-          encoded_id = urllib.parse.quote(project_id, safe="")
-
-          for attempt in range(120):
-              time.sleep(5)
-              proj_resp = requests.get(f"http://localhost:8081/api/v1/cbom/{encoded_id}", timeout=15)
-              if proj_resp.status_code == 200 and proj_resp.text.strip():
-                  data = proj_resp.json()
-                  cbom_report = data.get("bom", data) if isinstance(data, dict) else data
-                  print(f"Fetched CBOM via /api/v1/cbom/{encoded_id} after {(attempt + 1) * 5}s")
+          while True:
+              # Stop cleanly before GitHub's 60m job timeout (at 50m) so next scheduled/dispatched run continues safely
+              if time.time() - start_time > 50 * 60:
+                  log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly so next run continues.")
                   break
 
-              latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
-              if latest and json.dumps(latest) != before_str:
-                  entry = latest[0]
-                  cbom_report = entry.get("bom", entry) if isinstance(entry, dict) else entry
-                  print(f"Fetched new CBOM via /api/v1/cbom/last/1 after {(attempt + 1) * 5}s")
+              log("Checking queue for next repo...")
+              q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=15)
+              if q_resp.status_code in (204, 404) or not q_resp.text.strip():
+                  log(f"Nothing left in the queue. Finished! Total repos scanned: {processed_count}.")
+                  break
+              q_resp.raise_for_status()
+
+              payload = q_resp.json()
+              job = payload.get("scan") or payload.get("job") or payload
+              repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
+              branch = job.get("branch") or "main"
+              scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
+              gh_token = job.get("githubToken") or ""
+
+              if not repo_url or not scan_id:
+                  log(f"Nothing actionable left in queue (response: {payload}). Exiting.")
                   break
 
-          if not cbom_report:
-              raise RuntimeError("Timed out waiting for CBOMkit to generate the CycloneDX CBOM report.")
+              log(f"pickup scan repo {repo_url} (scan_id: {scan_id}, branch: {branch})")
 
-          # 4. Upload completed CBOM report back to cbom.in
-          submit_resp = requests.post(
-              f"{server_url}/api/scan/{scan_id}/upload-cbom",
-              json={
-                  "cbom": cbom_report,
-                  "branch": branch
-              },
-              headers=headers,
-              timeout=30
-          )
-          print(f"Upload response ({submit_resp.status_code}): {submit_resp.text[:300]}")
-          submit_resp.raise_for_status()
-          print(f"Successfully uploaded CBOM report for scan {scan_id}.")
+              before = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
+              before_str = json.dumps(before)
+
+              scan_body = {"scanUrl": repo_url, "branch": branch}
+              if gh_token:
+                  scan_body["credentials"] = {"token": gh_token}
+
+              scan_resp = requests.post(
+                  "http://localhost:8081/api/v1/scan",
+                  json=scan_body,
+                  timeout=60
+              )
+              scan_resp.raise_for_status()
+              log(f"submitted repo {repo_url} for scan (HTTP {scan_resp.status_code})")
+
+              cbom_report = None
+              project_id = repo_url.replace("https://", "").replace("http://", "").rstrip("/")
+              encoded_id = urllib.parse.quote(project_id, safe="")
+
+              log("waiting for scan...")
+              for attempt in range(180):
+                  time.sleep(5)
+                  elapsed = (attempt + 1) * 5
+                  log(f"polling for the status ({elapsed}s elapsed)...")
+
+                  proj_resp = requests.get(f"http://localhost:8081/api/v1/cbom/{encoded_id}", timeout=15)
+                  if proj_resp.status_code == 200 and proj_resp.text.strip():
+                      data = proj_resp.json()
+                      cbom_report = data.get("bom", data) if isinstance(data, dict) else data
+                      break
+
+                  latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
+                  if latest and json.dumps(latest) != before_str:
+                      entry = latest[0]
+                      cbom_report = entry.get("bom", entry) if isinstance(entry, dict) else entry
+                      break
+
+                  log("waiting for scan...")
+                  if elapsed % 30 == 0:
+                      tail_backend_logs(8)
+
+              if not cbom_report:
+                  log(f"Scan timed out for repo {repo_url}. Dumping CBOMkit backend logs:")
+                  tail_backend_logs(80)
+                  raise RuntimeError(f"Timed out waiting for CBOMkit to generate CBOM for {repo_url}")
+
+              components_count = len(cbom_report.get("components", [])) if isinstance(cbom_report, dict) else 0
+              result_summary = f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, components={components_count}, bytes={len(json.dumps(cbom_report))}" if isinstance(cbom_report, dict) else str(cbom_report)[:200]
+              log(f"finished scan for repo {repo_url} here are the result: {result_summary}")
+
+              log(f"submitting the results to server for repo {repo_url}...")
+              submit_resp = requests.post(
+                  f"{server_url}/api/scan/{scan_id}/upload-cbom",
+                  json={
+                      "cbom": cbom_report,
+                      "branch": branch
+                  },
+                  headers=headers,
+                  timeout=30
+              )
+              submit_resp.raise_for_status()
+              processed_count += 1
+              log(f"submitted successfully (HTTP {submit_resp.status_code})! pickup next repo...")
           EOF
+
+      - name: Print CBOMkit backend logs on failure
+        if: failure()
+        run: docker logs --tail 100 cbom-scan-worker-backend-1 || true
 
       - name: Tear down containers
         if: always()
