@@ -109,7 +109,7 @@ jobs:
 
               log("waiting for scan...")
               for attempt in range(180):
-                  time.sleep(5)
+                  time.sleep(120)
                   elapsed = (attempt + 1) * 5
                   log(f"polling for the status ({elapsed}s elapsed)...")
 
