@@ -69,7 +69,7 @@ jobs:
                   break
 
               log("Checking queue for next repo...")
-              q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=15)
+              q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=60)
               if q_resp.status_code in (204, 404) or not q_resp.text.strip():
                   log(f"Nothing left in the queue. Finished! Total repos scanned: {processed_count}.")
                   break
@@ -88,7 +88,7 @@ jobs:
 
               log(f"pickup scan repo {repo_url} (scan_id: {scan_id}, branch: {branch})")
 
-              before = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
+              before = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=60).json()
               before_str = json.dumps(before)
 
               scan_body = {"scanUrl": repo_url, "branch": branch}
@@ -113,13 +113,13 @@ jobs:
                   elapsed = (attempt + 1) * 5
                   log(f"polling for the status ({elapsed}s elapsed)...")
 
-                  proj_resp = requests.get(f"http://localhost:8081/api/v1/cbom/{encoded_id}", timeout=15)
+                  proj_resp = requests.get(f"http://localhost:8081/api/v1/cbom/{encoded_id}", timeout=60)
                   if proj_resp.status_code == 200 and proj_resp.text.strip():
                       data = proj_resp.json()
                       cbom_report = data.get("bom", data) if isinstance(data, dict) else data
                       break
 
-                  latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=15).json()
+                  latest = requests.get("http://localhost:8081/api/v1/cbom/last/1", timeout=60).json()
                   if latest and json.dumps(latest) != before_str:
                       entry = latest[0]
                       cbom_report = entry.get("bom", entry) if isinstance(entry, dict) else entry
