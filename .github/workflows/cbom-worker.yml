@@ -12,15 +12,72 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Check scan queue
+        id: queue-check
+        env:
+          CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
+          CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
+          request = urllib.request.Request(
+              f"{server_url}/api/queue/scan/request-pickup",
+              headers={"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]},
+              method="PUT",
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  body = response.read()
+          except urllib.error.HTTPError as error:
+              if error.code in (204, 404):
+                  body = b""
+              else:
+                  raise
+
+          if not body.strip():
+              print("Scan queue is empty; ending this workflow successfully.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("has_jobs=false\n")
+              raise SystemExit(0)
+
+          payload = json.loads(body)
+          job = payload.get("scan") or payload.get("job") or payload
+          repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
+          scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
+          if not repo_url or not scan_id:
+              print("Queue response contains no actionable scan; ending this workflow successfully.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("has_jobs=false\n")
+              raise SystemExit(0)
+
+          # Keep the claimed job for the processing step; do not request it twice.
+          first_scan_file = os.path.join(os.environ["RUNNER_TEMP"], "first-scan.json")
+          with open(first_scan_file, "w") as scan_file:
+              json.dump(payload, scan_file)
+          os.chmod(first_scan_file, 0o600)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("has_jobs=true\n")
+          print("Scan queue has work; continuing to start the worker.")
+          PY
+
       - name: Checkout repository
+        if: steps.queue-check.outputs.has_jobs == 'true'
         uses: actions/checkout@v4
 
       - name: Free up runner disk space
+        if: steps.queue-check.outputs.has_jobs == 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h
 
       - name: Log in to GitHub Container Registry
+        if: steps.queue-check.outputs.has_jobs == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -28,6 +85,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Start CBOMkit worker services
+        if: steps.queue-check.outputs.has_jobs == 'true'
         run: |
           docker compose -f docker-compose.worker.yml up -d
           echo "Waiting for CBOMkit Quarkus API on port 8081..."
@@ -35,9 +93,11 @@ jobs:
           echo "CBOMkit backend is healthy and ready."
 
       - name: Process scan queue until empty
+        if: steps.queue-check.outputs.has_jobs == 'true'
         env:
           CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
           CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+          FIRST_SCAN_FILE: ${{ runner.temp }}/first-scan.json
         run: |
           pip install -q requests
           python3 -u - << 'EOF'
@@ -63,19 +123,27 @@ jobs:
           start_time = time.time()
           processed_count = 0
 
+          with open(os.environ["FIRST_SCAN_FILE"]) as scan_file:
+              first_payload = json.load(scan_file)
+
           while True:
               if time.time() - start_time > 50 * 60:
                   log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly so next run continues.")
                   break
 
-              log("Checking queue for next repo...")
-              q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=60)
-              if q_resp.status_code in (204, 404) or not q_resp.text.strip():
-                  log(f"Nothing left in the queue. Finished! Total repos scanned: {processed_count}.")
-                  break
-              q_resp.raise_for_status()
+              if first_payload is not None:
+                  payload = first_payload
+                  first_payload = None
+                  log("Processing the scan claimed during the initial queue check...")
+              else:
+                  log("Checking queue for next repo...")
+                  q_resp = requests.put(f"{server_url}/api/queue/scan/request-pickup", headers=headers, timeout=60)
+                  if q_resp.status_code in (204, 404) or not q_resp.text.strip():
+                      log(f"Nothing left in the queue. Finished! Total repos scanned: {processed_count}.")
+                      break
+                  q_resp.raise_for_status()
+                  payload = q_resp.json()
 
-              payload = q_resp.json()
               job = payload.get("scan") or payload.get("job") or payload
               repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
               branch = job.get("branch") or "main"
@@ -135,7 +203,7 @@ jobs:
                   raise RuntimeError(f"Timed out waiting for CBOMkit to generate CBOM for {repo_url}")
 
               components_count = len(cbom_report.get("components", [])) if isinstance(cbom_report, dict) else 0
-              result_summary = f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, components={components_count}, bytes={len(json.dumps(cbom_report))}" if isinstance(cbom_report, dict) else str(cbom_report)[:200]
+              result_summary = f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, components={components_count}, bytes={len(json.dumps(cbom_report))}" if isinstance(cbom_report, dict) else "non-object CBOM report"
               log(f"finished scan for repo {repo_url} here are the result: {result_summary}")
 
               log(f"submitting the results to server for repo {repo_url}...")
@@ -156,9 +224,9 @@ jobs:
           EOF
 
       - name: Print CBOMkit backend logs on failure
-        if: failure()
+        if: failure() && steps.queue-check.outputs.has_jobs == 'true'
         run: docker logs --tail 100 cbom-scan-worker-backend-1 || true
 
       - name: Tear down containers
-        if: always()
+        if: always() && steps.queue-check.outputs.has_jobs == 'true'
         run: docker compose -f docker-compose.worker.yml down -v
