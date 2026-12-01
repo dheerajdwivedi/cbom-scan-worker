@@ -10,7 +10,7 @@ on:
 jobs:
   process-queue:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout worker scripts
@@ -54,3 +54,10 @@ jobs:
           name: cbom-scan-results-${{ github.run_id }}
           path: ${{ github.workspace }}/scan-results.csv
           retention-days: 30
+
+      - name: Prune unused Docker images and volumes
+        if: always() && steps.queue-check.outputs.has_jobs == 'true'
+        run: |
+          rm -rf /tmp/scan-*
+          docker image prune -a -f || true
+          docker volume prune -f || true
