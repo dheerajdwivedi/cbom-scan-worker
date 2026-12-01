@@ -1,0 +1,285 @@
+import csv
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import requests
+
+from scripts.theia_worker.cbom_processor import (
+    deduplicate_cbom_components,
+    filter_cbom_report,
+)
+
+DEFAULT_IGNORE_PATTERNS = [
+    ".git/",
+    "**/node_modules/**",
+    "**/vendor/**",
+    "**/docs/**",
+    "**/doc/**",
+    "**/*.md",
+    "**/*.mdx",
+    "**/test/**",
+    "**/tests/**",
+    "**/__tests__/**",
+    "**/fixtures/**",
+    "**/testdata/**",
+    "**/mocks/**",
+    "**/__mocks__/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/*_test.go",
+    "**/test_*.py",
+]
+
+CSV_FIELDS = ["repo_name", "branch", "pickup_time", "finish_time", "status", "note"]
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def normalize_repo_url(raw_url: str) -> str:
+    raw_url = raw_url.strip().rstrip("/")
+    if "://" not in raw_url and not raw_url.startswith("git@"):
+        if raw_url.startswith("github.com/"):
+            raw_url = f"https://{raw_url}"
+        elif raw_url.count("/") == 1:
+            raw_url = f"https://github.com/{raw_url}"
+    return raw_url
+
+
+def build_clone_url(repo_url: str, token: str) -> str:
+    normalized = normalize_repo_url(repo_url)
+    if not token:
+        return normalized
+    parsed = urllib.parse.urlparse(normalized)
+    if parsed.scheme in ("http", "https") and parsed.netloc == "github.com":
+        return parsed._replace(netloc=f"x-access-token:{token}@github.com").geturl()
+    return normalized
+
+
+def extract_repo_name(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.path:
+        return parsed.path.lstrip("/")
+    return cleaned
+
+
+def redact(text: str, token: str) -> str:
+    if not text:
+        return ""
+    out = " ".join(str(text).split())
+    if token:
+        out = out.replace(token, "***")
+    return out[:500]
+
+
+def write_step_summary(results: list[dict]) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path or not results:
+        return
+    with open(summary_path, "a", encoding="utf-8") as sf:
+        sf.write("### CBOMkit-theia Scan Results\n\n")
+        sf.write("| Repo Name | Branch | Pickup Time (UTC) | Finish Time (UTC) | Status | Note |\n")
+        sf.write("| :--- | :--- | :--- | :--- | :--- | :--- |\n")
+        for r in results:
+            safe_note = r["note"].replace("|", "\\|")
+            sf.write(
+                f"| `{r['repo_name']}` | `{r['branch']}` | {r['pickup_time']} "
+                f"| {r['finish_time']} | **{r['status']}** | {safe_note} |\n"
+            )
+
+
+def main() -> None:
+    server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
+    headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
+    results_csv = os.environ["RESULTS_CSV"]
+    start_time = time.time()
+    processed_count = 0
+    results: list[dict] = []
+
+    with open(results_csv, "w", newline="", encoding="utf-8") as cf:
+        csv.DictWriter(cf, fieldnames=CSV_FIELDS).writeheader()
+
+    def record_result(repo_name: str, branch: str, pickup_time: str, status: str, note: str) -> None:
+        row = {
+            "repo_name": repo_name,
+            "branch": branch or "default",
+            "pickup_time": pickup_time,
+            "finish_time": utc_now(),
+            "status": status,
+            "note": note,
+        }
+        results.append(row)
+        with open(results_csv, "a", newline="", encoding="utf-8") as cf:
+            csv.DictWriter(cf, fieldnames=CSV_FIELDS).writerow(row)
+
+    with open(os.environ["FIRST_SCAN_FILE"], encoding="utf-8") as f:
+        first_payload = json.load(f)
+
+    try:
+        while True:
+            if time.time() - start_time > 50 * 60:
+                log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly.")
+                break
+
+            if first_payload is not None:
+                payload = first_payload
+                first_payload = None
+                log("Processing scan claimed during initial queue check...")
+            else:
+                log("Checking queue for next repo...")
+                q_resp = requests.put(
+                    f"{server_url}/api/queue/scan/request-pickup",
+                    headers=headers,
+                    timeout=60,
+                )
+                if q_resp.status_code in (204, 404) or not q_resp.text.strip():
+                    log(f"Queue empty. Finished! Total repos scanned: {processed_count}.")
+                    break
+                q_resp.raise_for_status()
+                payload = q_resp.json()
+
+            pickup_time = utc_now()
+            job = payload.get("scan") or payload.get("job") or payload
+            repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl") or ""
+            branch = job.get("branch") or ""
+            scan_id = job.get("scanId") or job.get("scan_id") or job.get("id") or ""
+            gh_token = job.get("githubToken") or ""
+
+            if not repo_url or not scan_id:
+                log(f"No actionable scan in response: {payload}. Exiting.")
+                break
+
+            repo_name = extract_repo_name(repo_url)
+            log(f"Picked up {repo_name} (scan_id: {scan_id}, branch: {branch or 'default'})")
+            work_dir = tempfile.mkdtemp(prefix=f"scan-{scan_id}-")
+            repo_dir = os.path.join(work_dir, "repo")
+
+            try:
+                clone_url = build_clone_url(repo_url, gh_token)
+                git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+                log("Cloning repository...")
+                clone_cmd = ["git", "clone", "--depth", "1"]
+                if branch:
+                    clone_cmd += ["--branch", branch]
+                clone_cmd += [clone_url, repo_dir]
+
+                clone_res = subprocess.run(
+                    clone_cmd,
+                    env=git_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+                effective_branch = branch or "default"
+                if clone_res.returncode != 0 and branch and "Remote branch" in clone_res.stderr:
+                    log(f"Branch '{branch}' not found; retrying default branch...")
+                    clone_res = subprocess.run(
+                        ["git", "clone", "--depth", "1", clone_url, repo_dir],
+                        env=git_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    if clone_res.returncode == 0:
+                        effective_branch = "default (fallback)"
+
+                if clone_res.returncode != 0:
+                    err_note = redact(clone_res.stderr or clone_res.stdout, gh_token)
+                    log(f"Clone failed for {repo_name} (exit {clone_res.returncode}): {err_note}")
+                    record_result(repo_name, branch, pickup_time, "FAILED_CLONE", err_note)
+                    continue
+
+                extra_ignores = job.get("ignorePatterns") or []
+                ignore_patterns = DEFAULT_IGNORE_PATTERNS + [
+                    p.strip() for p in extra_ignores if isinstance(p, str) and p.strip()
+                ]
+                ignore_args = []
+                for pattern in ignore_patterns:
+                    ignore_args.extend(["--ignore", pattern])
+
+                log("Running cbomkit-theia dir scan in Docker...")
+                scan_proc = subprocess.run(
+                    [
+                        "docker", "run", "--rm",
+                        "-v", f"{repo_dir}:/repo:ro",
+                        "cbomkit-theia:local",
+                        "dir", "/repo",
+                        *ignore_args,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+                if scan_proc.returncode != 0:
+                    err_note = redact(scan_proc.stderr or scan_proc.stdout, gh_token)
+                    log(f"Scan failed for {repo_name} (exit {scan_proc.returncode}): {err_note}")
+                    record_result(repo_name, effective_branch, pickup_time, "FAILED_SCAN", err_note)
+                    continue
+
+                cbom_report = json.loads(scan_proc.stdout)
+                cbom_report, filtered_count = filter_cbom_report(cbom_report)
+                cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
+
+                components_count = len(cbom_report.get("components", []))
+                log(
+                    f"Scan complete for {repo_name}: "
+                    f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, "
+                    f"specVersion={cbom_report.get('specVersion', '1.6')}, "
+                    f"components={components_count} "
+                    f"(filtered={filtered_count}, deduplicated={merged_count})"
+                )
+
+                log(f"Uploading CBOM to {server_url}/api/scan/{scan_id}/upload-cbom...")
+                submit_resp = requests.post(
+                    f"{server_url}/api/scan/{scan_id}/upload-cbom",
+                    json={
+                        "cbomJson": cbom_report,
+                        "fileName": f"{scan_id}.json",
+                    },
+                    headers=headers,
+                    timeout=30,
+                )
+                if not submit_resp.ok:
+                    err_note = f"HTTP {submit_resp.status_code}: {redact(submit_resp.text, gh_token)}"
+                    log(f"Upload failed: {err_note}")
+                    record_result(repo_name, effective_branch, pickup_time, "FAILED_UPLOAD", err_note)
+                    continue
+
+                processed_count += 1
+                log(f"Uploaded successfully (HTTP {submit_resp.status_code}).")
+                record_result(
+                    repo_name,
+                    effective_branch,
+                    pickup_time,
+                    "SUCCESS",
+                    f"components={components_count}, filtered={filtered_count}, deduped={merged_count}",
+                )
+
+            except Exception as exc:
+                err_note = redact(str(exc), gh_token)
+                log(f"Unexpected error processing {repo_name}: {err_note}")
+                record_result(repo_name, branch, pickup_time, "ERROR", err_note)
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+    finally:
+        write_step_summary(results)
+
+
+if __name__ == "__main__":
+    main()
