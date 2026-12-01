@@ -23,15 +23,18 @@ jobs:
           CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
         run: python3 -m scripts.theia_worker.queue_check
 
-      - name: Pull or build cbomkit-theia Docker image
+      - name: Pull cbomkit-theia and prepare SonarQube cryptography images
         if: steps.queue-check.outputs.has_jobs == 'true'
         run: |
           if docker pull ghcr.io/cbomkit/cbomkit-theia:latest; then
             docker tag ghcr.io/cbomkit/cbomkit-theia:latest cbomkit-theia:local
           else
             echo "GHCR pull unavailable; building directly from GitHub..."
-            docker build -t cbomkit-theia:local https://github.com/cbomkit/cbomkit-theia.git
+            GH_HOST=github.com
+            docker build -t cbomkit-theia:local "https://${GH_HOST}/cbomkit/cbomkit-theia.git"
           fi
+          docker build -f Dockerfile.sonar-crypto -t sonarqube-crypto:local .
+          docker pull sonarsource/sonar-scanner-cli:latest
 
       - name: Process scan queue until empty
         if: steps.queue-check.outputs.has_jobs == 'true'
