@@ -14,7 +14,7 @@ jobs:
 
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Check scan queue
         id: queue-check
@@ -31,7 +31,7 @@ jobs:
           else
             echo "GHCR pull unavailable; building directly from GitHub..."
             GH_HOST=github.com
-            docker build -t cbomkit-theia:local "https://${GH_HOST}/cbomkit/cbomkit-theia.git"
+            docker build -t cbomkit-theia:local "https://${GH_HOST}/cbomkit/cbomkit-theia.git#main"
           fi
           docker build -f Dockerfile.sonar-crypto -t sonarqube-crypto:local .
           docker pull sonarsource/sonar-scanner-cli:latest
@@ -49,7 +49,7 @@ jobs:
 
       - name: Upload scan results log
         if: always() && steps.queue-check.outputs.has_jobs == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: cbom-scan-results-${{ github.run_id }}
           path: ${{ github.workspace }}/scan-results.csv
