@@ -9,8 +9,10 @@ import time
 import urllib.parse
 import requests
 
+from scripts.theia_worker.ast_scanner import scan_repository_ast
 from scripts.theia_worker.cbom_processor import (
     deduplicate_cbom_components,
+    enrich_cbom_pqc_status,
     filter_cbom_report,
 )
 
@@ -18,6 +20,7 @@ DEFAULT_IGNORE_PATTERNS = [
     ".git/",
     "**/node_modules/**",
     "**/vendor/**",
+    "**/vectors/**",
     "**/docs/**",
     "**/doc/**",
     "**/*.md",
@@ -90,7 +93,7 @@ def write_step_summary(results: list[dict]) -> None:
     if not summary_path or not results:
         return
     with open(summary_path, "a", encoding="utf-8") as sf:
-        sf.write("### CBOMkit-theia Scan Results\n\n")
+        sf.write("### CBOMkit-theia + AST Scan Results\n\n")
         sf.write("| Repo Name | Branch | Pickup Time (UTC) | Finish Time (UTC) | Status | Note |\n")
         sf.write("| :--- | :--- | :--- | :--- | :--- | :--- |\n")
         for r in results:
@@ -233,16 +236,19 @@ def main() -> None:
                     continue
 
                 cbom_report = json.loads(scan_proc.stdout)
+                ast_components = scan_repository_ast(repo_dir)
+                cbom_report.setdefault("components", []).extend(ast_components)
+
                 cbom_report, filtered_count = filter_cbom_report(cbom_report)
                 cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
+                cbom_report, pqc_counts = enrich_cbom_pqc_status(cbom_report)
 
                 components_count = len(cbom_report.get("components", []))
                 log(
                     f"Scan complete for {repo_name}: "
-                    f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, "
-                    f"specVersion={cbom_report.get('specVersion', '1.6')}, "
                     f"components={components_count} "
-                    f"(filtered={filtered_count}, deduplicated={merged_count})"
+                    f"(ast={len(ast_components)}, filtered={filtered_count}, deduped={merged_count}, "
+                    f"safe={pqc_counts['quantum-safe']}, vulnerable={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']})"
                 )
 
                 log(f"Uploading CBOM to {server_url}/api/scan/{scan_id}/upload-cbom...")
@@ -268,7 +274,7 @@ def main() -> None:
                     effective_branch,
                     pickup_time,
                     "SUCCESS",
-                    f"components={components_count}, filtered={filtered_count}, deduped={merged_count}",
+                    f"components={components_count}, ast={len(ast_components)}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
                 )
 
             except Exception as exc:
@@ -282,4 +288,3 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
