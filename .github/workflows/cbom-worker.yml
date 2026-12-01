@@ -68,7 +68,7 @@ jobs:
 
       - name: Checkout repository
         if: steps.queue-check.outputs.has_jobs == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Free up runner disk space
         if: steps.queue-check.outputs.has_jobs == 'true'
