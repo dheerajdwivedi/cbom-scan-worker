@@ -21,6 +21,9 @@ from scripts.theia_worker.sonar_crypto_scanner import (
     should_run_sonar_crypto,
 )
 
+import glob
+
+
 DEFAULT_IGNORE_PATTERNS = [
     ".git/",
     "**/node_modules/**",
@@ -44,6 +47,17 @@ DEFAULT_IGNORE_PATTERNS = [
 ]
 
 CSV_FIELDS = ["repo_name", "branch", "pickup_time", "finish_time", "status", "note"]
+
+
+def cleanup_scan_artifacts(work_dir: str) -> None:
+    shutil.rmtree(work_dir, ignore_errors=True)
+    for stale_dir in glob.glob("/tmp/scan-*"):
+        shutil.rmtree(stale_dir, ignore_errors=True)
+    subprocess.run(
+        ["docker", "image", "prune", "-f"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def utc_now() -> str:
@@ -315,7 +329,7 @@ def main() -> None:
                     log(f"Unexpected error processing {repo_name}: {err_note}")
                     record_result(repo_name, branch, pickup_time, "ERROR", err_note)
                 finally:
-                    shutil.rmtree(work_dir, ignore_errors=True)
+                    cleanup_scan_artifacts(work_dir)
     finally:
         write_step_summary(results)
 
