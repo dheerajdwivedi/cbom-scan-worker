@@ -1,0 +1,195 @@
+name: CBOMkit-theia Scan Queue Worker
+
+on:
+  repository_dispatch:
+    types: [scan_queued]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  process-queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check scan queue
+        id: queue-check
+        env:
+          CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
+          CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+
+          server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
+          req = urllib.request.Request(
+              f"{server_url}/api/queue/scan/request-pickup",
+              headers={"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]},
+              method="PUT",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = resp.read()
+          except urllib.error.HTTPError as err:
+              if err.code in (204, 404):
+                  body = b""
+              else:
+                  raise
+
+          if not body.strip():
+              print("Scan queue is empty; ending workflow.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("has_jobs=false\n")
+              raise SystemExit(0)
+
+          payload = json.loads(body)
+          job = payload.get("scan") or payload.get("job") or payload
+          repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
+          scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
+
+          if not repo_url or not scan_id:
+              print("Queue response contains no actionable scan; ending workflow.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("has_jobs=false\n")
+              raise SystemExit(0)
+
+          first_scan_file = os.path.join(os.environ["RUNNER_TEMP"], "first-scan.json")
+          with open(first_scan_file, "w") as f:
+              json.dump(payload, f)
+          os.chmod(first_scan_file, 0o600)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("has_jobs=true\n")
+          print(f"Claimed initial job {scan_id} ({repo_url}); proceeding to pull cbomkit-theia.")
+          PY
+
+      - name: Pull or build cbomkit-theia Docker image
+        if: steps.queue-check.outputs.has_jobs == 'true'
+        run: |
+          if docker pull ghcr.io/cbomkit/cbomkit-theia:latest; then
+            docker tag ghcr.io/cbomkit/cbomkit-theia:latest cbomkit-theia:local
+          else
+            echo "GHCR pull unavailable; building directly from GitHub..."
+            docker build -t cbomkit-theia:local https://github.com/cbomkit/cbomkit-theia.git
+          fi
+
+      - name: Process scan queue until empty
+        if: steps.queue-check.outputs.has_jobs == 'true'
+        env:
+          CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
+          CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+          FIRST_SCAN_FILE: ${{ runner.temp }}/first-scan.json
+        run: |
+          pip install -q requests
+          python3 -u - <<'EOF'
+          import json, os, shutil, subprocess, tempfile, time, urllib.parse, requests
+
+          def log(msg):
+              print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def build_clone_url(repo_url, token):
+              if not token:
+                  return repo_url
+              parsed = urllib.parse.urlparse(repo_url)
+              if parsed.scheme in ("http", "https") and parsed.netloc == "github.com":
+                  return parsed._replace(netloc=f"x-access-token:{token}@github.com").geturl()
+              return repo_url
+
+          server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
+          headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
+          start_time = time.time()
+          processed_count = 0
+
+          with open(os.environ["FIRST_SCAN_FILE"]) as f:
+              first_payload = json.load(f)
+
+          while True:
+              if time.time() - start_time > 50 * 60:
+                  log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly.")
+                  break
+
+              if first_payload is not None:
+                  payload = first_payload
+                  first_payload = None
+                  log("Processing scan claimed during initial queue check...")
+              else:
+                  log("Checking queue for next repo...")
+                  q_resp = requests.put(
+                      f"{server_url}/api/queue/scan/request-pickup",
+                      headers=headers,
+                      timeout=60,
+                  )
+                  if q_resp.status_code in (204, 404) or not q_resp.text.strip():
+                      log(f"Queue empty. Finished! Total repos scanned: {processed_count}.")
+                      break
+                  q_resp.raise_for_status()
+                  payload = q_resp.json()
+
+              job = payload.get("scan") or payload.get("job") or payload
+              repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
+              branch = job.get("branch") or ""
+              scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
+              gh_token = job.get("githubToken") or ""
+
+              if not repo_url or not scan_id:
+                  log(f"No actionable scan in response: {payload}. Exiting.")
+                  break
+
+              log(f"Picked up {repo_url} (scan_id: {scan_id}, branch: {branch or 'default'})")
+              work_dir = tempfile.mkdtemp(prefix=f"scan-{scan_id}-")
+              repo_dir = os.path.join(work_dir, "repo")
+
+              try:
+                  clone_url = build_clone_url(repo_url, gh_token)
+                  clone_cmd = ["git", "clone", "--depth", "1"]
+                  if branch:
+                      clone_cmd += ["--branch", branch]
+                  clone_cmd += [clone_url, repo_dir]
+
+                  log("Cloning repository...")
+                  subprocess.run(clone_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+                  log("Running cbomkit-theia dir scan in Docker...")
+                  scan_proc = subprocess.run(
+                      [
+                          "docker", "run", "--rm",
+                          "-v", f"{repo_dir}:/repo:ro",
+                          "cbomkit-theia:local",
+                          "dir", "/repo", "--ignore", ".git/",
+                      ],
+                      check=True,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      text=True,
+                  )
+
+                  cbom_report = json.loads(scan_proc.stdout)
+                  components_count = len(cbom_report.get("components", []))
+                  log(
+                      f"Scan complete for {repo_url}: "
+                      f"bomFormat={cbom_report.get('bomFormat', 'CycloneDX')}, "
+                      f"specVersion={cbom_report.get('specVersion', '1.6')}, "
+                      f"components={components_count}"
+                  )
+
+                  log(f"Uploading CBOM to {server_url}/api/scan/{scan_id}/upload-cbom...")
+                  submit_resp = requests.post(
+                      f"{server_url}/api/scan/{scan_id}/upload-cbom",
+                      json={
+                          "cbomJson": cbom_report,
+                          "fileName": f"{scan_id}.json",
+                      },
+                      headers=headers,
+                      timeout=30,
+                  )
+                  if not submit_resp.ok:
+                      log(f"Upload failed (HTTP {submit_resp.status_code}): {submit_resp.text[:500]}")
+                  submit_resp.raise_for_status()
+
+                  processed_count += 1
+                  log(f"Uploaded successfully (HTTP {submit_resp.status_code}).")
+
+              finally:
+                  shutil.rmtree(work_dir, ignore_errors=True)
+          EOF
