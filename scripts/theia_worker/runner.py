@@ -236,6 +236,11 @@ def main() -> None:
                     continue
 
                 cbom_report = json.loads(scan_proc.stdout)
+                if not isinstance(cbom_report.get("components"), list):
+                    cbom_report["components"] = []
+                if not isinstance(cbom_report.get("dependencies"), list):
+                    cbom_report["dependencies"] = []
+
                 ast_components = scan_repository_ast(repo_dir)
                 cbom_report.setdefault("components", []).extend(ast_components)
 
