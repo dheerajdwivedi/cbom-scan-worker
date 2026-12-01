@@ -1,0 +1,11 @@
+FROM sonarqube:community
+
+USER root
+ARG SONAR_CRYPTO_VERSION=1.7.0
+ARG GH_HOST=github.com
+RUN curl -fsSL \
+    "https://${GH_HOST}/cbomkit/sonar-cryptography/releases/download/${SONAR_CRYPTO_VERSION}/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar" \
+    -o /opt/sonarqube/extensions/plugins/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar \
+    && chown sonarqube:sonarqube /opt/sonarqube/extensions/plugins/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar
+
+USER sonarqube
