@@ -41,7 +41,7 @@ jobs:
           FIRST_SCAN_FILE: ${{ runner.temp }}/first-scan.json
           RESULTS_CSV: ${{ github.workspace }}/scan-results.csv
         run: |
-          pip install -q requests
+          pip install -q requests tree-sitter-language-pack
           python3 -u -m scripts.theia_worker.runner
 
       - name: Upload scan results log
