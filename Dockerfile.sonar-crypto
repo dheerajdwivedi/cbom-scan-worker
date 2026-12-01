@@ -1,10 +1,14 @@
+FROM maven:3.9-eclipse-temurin-21 AS builder
+
+ARG SONAR_CRYPTO_VERSION=1.7.0
+RUN git clone --depth 1 --branch "${SONAR_CRYPTO_VERSION}" \
+    https://github.com/cbomkit/sonar-cryptography.git /build \
+    && mvn -f /build/pom.xml package -DskipTests -B -q
+
 FROM sonarqube:community
 
 USER root
-ARG SONAR_CRYPTO_VERSION=1.7.0
-RUN curl -fsSL \
-    "https://repo1.maven.org/maven2/org/pqca/sonar-cryptography-plugin/${SONAR_CRYPTO_VERSION}/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar" \
-    -o /opt/sonarqube/extensions/plugins/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar \
-    && chown sonarqube:sonarqube /opt/sonarqube/extensions/plugins/sonar-cryptography-plugin-${SONAR_CRYPTO_VERSION}.jar
+COPY --from=builder /build/sonar-cryptography-plugin/target/sonar-cryptography-plugin-*.jar /opt/sonarqube/extensions/plugins/
+RUN chown -R sonarqube:sonarqube /opt/sonarqube/extensions/plugins/
 
 USER sonarqube
