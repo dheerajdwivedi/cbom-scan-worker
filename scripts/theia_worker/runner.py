@@ -2,6 +2,7 @@ import csv
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,10 @@ from scripts.theia_worker.cbom_processor import (
     deduplicate_cbom_components,
     enrich_cbom_pqc_status,
     filter_cbom_report,
+)
+from scripts.theia_worker.sonar_crypto_scanner import (
+    SonarCryptoSession,
+    should_run_sonar_crypto,
 )
 
 DEFAULT_IGNORE_PATTERNS = [
@@ -93,7 +98,7 @@ def write_step_summary(results: list[dict]) -> None:
     if not summary_path or not results:
         return
     with open(summary_path, "a", encoding="utf-8") as sf:
-        sf.write("### CBOMkit-theia + AST Scan Results\n\n")
+        sf.write("### CBOMkit-theia + Hybrid AST / Sonar-Cryptography Results\n\n")
         sf.write("| Repo Name | Branch | Pickup Time (UTC) | Finish Time (UTC) | Status | Note |\n")
         sf.write("| :--- | :--- | :--- | :--- | :--- | :--- |\n")
         for r in results:
@@ -132,162 +137,185 @@ def main() -> None:
         first_payload = json.load(f)
 
     try:
-        while True:
-            if time.time() - start_time > 50 * 60:
-                log(f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly.")
-                break
-
-            if first_payload is not None:
-                payload = first_payload
-                first_payload = None
-                log("Processing scan claimed during initial queue check...")
-            else:
-                log("Checking queue for next repo...")
-                q_resp = requests.put(
-                    f"{server_url}/api/queue/scan/request-pickup",
-                    headers=headers,
-                    timeout=60,
-                )
-                if q_resp.status_code in (204, 404) or not q_resp.text.strip():
-                    log(f"Queue empty. Finished! Total repos scanned: {processed_count}.")
+        with SonarCryptoSession() as sonar_session:
+            while True:
+                if time.time() - start_time > 50 * 60:
+                    log(
+                        f"Reached 50-minute worker window after processing {processed_count} repo(s). Exiting cleanly."
+                    )
                     break
-                q_resp.raise_for_status()
-                payload = q_resp.json()
 
-            pickup_time = utc_now()
-            job = payload.get("scan") or payload.get("job") or payload
-            repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl") or ""
-            branch = job.get("branch") or ""
-            scan_id = job.get("scanId") or job.get("scan_id") or job.get("id") or ""
-            gh_token = job.get("githubToken") or ""
+                if first_payload is not None:
+                    payload = first_payload
+                    first_payload = None
+                    log("Processing scan claimed during initial queue check...")
+                else:
+                    log("Checking queue for next repo...")
+                    q_resp = requests.put(
+                        f"{server_url}/api/queue/scan/request-pickup",
+                        headers=headers,
+                        timeout=60,
+                    )
+                    if q_resp.status_code in (204, 404) or not q_resp.text.strip():
+                        log(f"Queue empty. Finished! Total repos scanned: {processed_count}.")
+                        break
+                    q_resp.raise_for_status()
+                    payload = q_resp.json()
 
-            if not repo_url or not scan_id:
-                log(f"No actionable scan in response: {payload}. Exiting.")
-                break
+                pickup_time = utc_now()
+                job = payload.get("scan") or payload.get("job") or payload
+                repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl") or ""
+                branch = job.get("branch") or ""
+                scan_id = job.get("scanId") or job.get("scan_id") or job.get("id") or ""
+                gh_token = job.get("githubToken") or ""
 
-            repo_name = extract_repo_name(repo_url)
-            log(f"Picked up {repo_name} (scan_id: {scan_id}, branch: {branch or 'default'})")
-            work_dir = tempfile.mkdtemp(prefix=f"scan-{scan_id}-")
-            repo_dir = os.path.join(work_dir, "repo")
+                if not repo_url or not scan_id:
+                    log(f"No actionable scan in response: {payload}. Exiting.")
+                    break
 
-            try:
-                clone_url = build_clone_url(repo_url, gh_token)
-                git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                repo_name = extract_repo_name(repo_url)
+                log(f"Picked up {repo_name} (scan_id: {scan_id}, branch: {branch or 'default'})")
+                work_dir = tempfile.mkdtemp(prefix=f"scan-{scan_id}-")
+                repo_dir = os.path.join(work_dir, "repo")
 
-                log("Cloning repository...")
-                clone_cmd = ["git", "clone", "--depth", "1"]
-                if branch:
-                    clone_cmd += ["--branch", branch]
-                clone_cmd += [clone_url, repo_dir]
+                try:
+                    clone_url = build_clone_url(repo_url, gh_token)
+                    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
-                clone_res = subprocess.run(
-                    clone_cmd,
-                    env=git_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                    log("Cloning repository...")
+                    clone_cmd = ["git", "clone", "--depth", "1"]
+                    if branch:
+                        clone_cmd += ["--branch", branch]
+                    clone_cmd += [clone_url, repo_dir]
 
-                effective_branch = branch or "default"
-                if clone_res.returncode != 0 and branch and "Remote branch" in clone_res.stderr:
-                    log(f"Branch '{branch}' not found; retrying default branch...")
                     clone_res = subprocess.run(
-                        ["git", "clone", "--depth", "1", clone_url, repo_dir],
+                        clone_cmd,
                         env=git_env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
                     )
-                    if clone_res.returncode == 0:
-                        effective_branch = "default (fallback)"
 
-                if clone_res.returncode != 0:
-                    err_note = redact(clone_res.stderr or clone_res.stdout, gh_token)
-                    log(f"Clone failed for {repo_name} (exit {clone_res.returncode}): {err_note}")
-                    record_result(repo_name, branch, pickup_time, "FAILED_CLONE", err_note)
-                    continue
+                    effective_branch = branch or "default"
+                    if clone_res.returncode != 0 and branch and "Remote branch" in clone_res.stderr:
+                        log(f"Branch '{branch}' not found; retrying default branch...")
+                        clone_res = subprocess.run(
+                            ["git", "clone", "--depth", "1", clone_url, repo_dir],
+                            env=git_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        if clone_res.returncode == 0:
+                            effective_branch = "default (fallback)"
 
-                extra_ignores = job.get("ignorePatterns") or []
-                ignore_patterns = DEFAULT_IGNORE_PATTERNS + [
-                    p.strip() for p in extra_ignores if isinstance(p, str) and p.strip()
-                ]
-                ignore_args = []
-                for pattern in ignore_patterns:
-                    ignore_args.extend(["--ignore", pattern])
+                    if clone_res.returncode != 0:
+                        err_note = redact(clone_res.stderr or clone_res.stdout, gh_token)
+                        log(f"Clone failed for {repo_name} (exit {clone_res.returncode}): {err_note}")
+                        record_result(repo_name, branch, pickup_time, "FAILED_CLONE", err_note)
+                        continue
 
-                log("Running cbomkit-theia dir scan in Docker...")
-                scan_proc = subprocess.run(
-                    [
-                        "docker", "run", "--rm",
-                        "-v", f"{repo_dir}:/repo:ro",
-                        "cbomkit-theia:local",
-                        "dir", "/repo",
-                        *ignore_args,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                    extra_ignores = job.get("ignorePatterns") or []
+                    ignore_patterns = DEFAULT_IGNORE_PATTERNS + [
+                        p.strip() for p in extra_ignores if isinstance(p, str) and p.strip()
+                    ]
+                    ignore_args = []
+                    for pattern in ignore_patterns:
+                        ignore_args.extend(["--ignore", pattern])
 
-                if scan_proc.returncode != 0:
-                    err_note = redact(scan_proc.stderr or scan_proc.stdout, gh_token)
-                    log(f"Scan failed for {repo_name} (exit {scan_proc.returncode}): {err_note}")
-                    record_result(repo_name, effective_branch, pickup_time, "FAILED_SCAN", err_note)
-                    continue
+                    log("Running cbomkit-theia dir scan in Docker...")
+                    scan_proc = subprocess.run(
+                        [
+                            "docker",
+                            "run",
+                            "--rm",
+                            "-v",
+                            f"{repo_dir}:/repo:ro",
+                            "cbomkit-theia:local",
+                            "dir",
+                            "/repo",
+                            *ignore_args,
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
 
-                cbom_report = json.loads(scan_proc.stdout)
-                if not isinstance(cbom_report.get("components"), list):
-                    cbom_report["components"] = []
-                if not isinstance(cbom_report.get("dependencies"), list):
-                    cbom_report["dependencies"] = []
+                    if scan_proc.returncode != 0:
+                        err_note = redact(scan_proc.stderr or scan_proc.stdout, gh_token)
+                        log(f"Scan failed for {repo_name} (exit {scan_proc.returncode}): {err_note}")
+                        record_result(repo_name, effective_branch, pickup_time, "FAILED_SCAN", err_note)
+                        continue
 
-                ast_components = scan_repository_ast(repo_dir)
-                cbom_report.setdefault("components", []).extend(ast_components)
+                    cbom_report = json.loads(scan_proc.stdout)
+                    if not isinstance(cbom_report.get("components"), list):
+                        cbom_report["components"] = []
+                    if not isinstance(cbom_report.get("dependencies"), list):
+                        cbom_report["dependencies"] = []
 
-                cbom_report, filtered_count = filter_cbom_report(cbom_report)
-                cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
-                cbom_report, pqc_counts = enrich_cbom_pqc_status(cbom_report)
+                    run_sonar, primary_lang = should_run_sonar_crypto(repo_dir, job)
+                    sonar_note = "sonar=skipped"
+                    if run_sonar:
+                        log(
+                            f"Primary language '{primary_lang}' eligible for deep data-flow audit; "
+                            f"running sonar-cryptography on shared SonarQube instance..."
+                        )
+                        safe_proj_key = re.sub(r"[^A-Za-z0-9_.:-]", "_", f"cbom-{scan_id}")
+                        sonar_comps, sonar_deps, sonar_note = sonar_session.scan_repo(
+                            repo_dir,
+                            work_dir,
+                            project_key=safe_proj_key,
+                        )
+                        cbom_report["components"].extend(sonar_comps)
+                        cbom_report["dependencies"].extend(sonar_deps)
 
-                components_count = len(cbom_report.get("components", []))
-                log(
-                    f"Scan complete for {repo_name}: "
-                    f"components={components_count} "
-                    f"(ast={len(ast_components)}, filtered={filtered_count}, deduped={merged_count}, "
-                    f"safe={pqc_counts['quantum-safe']}, vulnerable={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']})"
-                )
+                    ast_components = scan_repository_ast(repo_dir)
+                    cbom_report["components"].extend(ast_components)
 
-                log(f"Uploading CBOM to {server_url}/api/scan/{scan_id}/upload-cbom...")
-                submit_resp = requests.post(
-                    f"{server_url}/api/scan/{scan_id}/upload-cbom",
-                    json={
-                        "cbomJson": cbom_report,
-                        "fileName": f"{scan_id}.json",
-                    },
-                    headers=headers,
-                    timeout=30,
-                )
-                if not submit_resp.ok:
-                    err_note = f"HTTP {submit_resp.status_code}: {redact(submit_resp.text, gh_token)}"
-                    log(f"Upload failed: {err_note}")
-                    record_result(repo_name, effective_branch, pickup_time, "FAILED_UPLOAD", err_note)
-                    continue
+                    cbom_report, filtered_count = filter_cbom_report(cbom_report)
+                    cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
+                    cbom_report, pqc_counts = enrich_cbom_pqc_status(cbom_report)
 
-                processed_count += 1
-                log(f"Uploaded successfully (HTTP {submit_resp.status_code}).")
-                record_result(
-                    repo_name,
-                    effective_branch,
-                    pickup_time,
-                    "SUCCESS",
-                    f"components={components_count}, ast={len(ast_components)}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
-                )
+                    components_count = len(cbom_report.get("components", []))
+                    log(
+                        f"Scan complete for {repo_name}: "
+                        f"components={components_count} "
+                        f"({sonar_note}, ast={len(ast_components)}, filtered={filtered_count}, deduped={merged_count}, "
+                        f"safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']})"
+                    )
 
-            except Exception as exc:
-                err_note = redact(str(exc), gh_token)
-                log(f"Unexpected error processing {repo_name}: {err_note}")
-                record_result(repo_name, branch, pickup_time, "ERROR", err_note)
-            finally:
-                shutil.rmtree(work_dir, ignore_errors=True)
+                    log(f"Uploading CBOM to {server_url}/api/scan/{scan_id}/upload-cbom...")
+                    submit_resp = requests.post(
+                        f"{server_url}/api/scan/{scan_id}/upload-cbom",
+                        json={
+                            "cbomJson": cbom_report,
+                            "fileName": f"{scan_id}.json",
+                        },
+                        headers=headers,
+                        timeout=30,
+                    )
+                    if not submit_resp.ok:
+                        err_note = f"HTTP {submit_resp.status_code}: {redact(submit_resp.text, gh_token)}"
+                        log(f"Upload failed: {err_note}")
+                        record_result(repo_name, effective_branch, pickup_time, "FAILED_UPLOAD", err_note)
+                        continue
+
+                    processed_count += 1
+                    log(f"Uploaded successfully (HTTP {submit_resp.status_code}).")
+                    record_result(
+                        repo_name,
+                        effective_branch,
+                        pickup_time,
+                        "SUCCESS",
+                        f"components={components_count}, {sonar_note}, ast={len(ast_components)}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
+                    )
+
+                except Exception as exc:
+                    err_note = redact(str(exc), gh_token)
+                    log(f"Unexpected error processing {repo_name}: {err_note}")
+                    record_result(repo_name, branch, pickup_time, "ERROR", err_note)
+                finally:
+                    shutil.rmtree(work_dir, ignore_errors=True)
     finally:
         write_step_summary(results)
 
