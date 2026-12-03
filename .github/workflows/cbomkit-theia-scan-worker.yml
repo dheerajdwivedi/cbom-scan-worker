@@ -14,7 +14,7 @@ jobs:
 
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Check scan queue
         id: queue-check
