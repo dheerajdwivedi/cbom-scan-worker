@@ -2,7 +2,17 @@ import os
 import re
 import uuid
 from pathlib import Path
-from tree_sitter_language_pack import get_parser
+
+from tree_sitter import Parser
+import tree_sitter_language_pack as tslp
+
+
+def get_parser(language_name: str) -> Parser:
+    """Instantiate a Tree-sitter Parser across old and new tree-sitter-language-pack versions."""
+    if hasattr(tslp, "get_parser"):
+        return tslp.get_parser(language_name)
+    return Parser(tslp.get_language(language_name))
+
 
 EXT_TO_LANG = {
     ".py": "python",
@@ -154,11 +164,12 @@ def _extract_call_nodes(root_node, source_bytes: bytes) -> list[tuple[int, str]]
     """Walks Tree-sitter AST and returns (1-based line_number, call_text) for direct call expressions."""
     matches = []
     stack = [root_node]
-
     while stack:
         curr = stack.pop()
         if curr.type in CALL_NODE_TYPES:
-            text = source_bytes[curr.start_byte : curr.end_byte].decode("utf-8", errors="replace")
+            text = source_bytes[curr.start_byte : curr.end_byte].decode(
+                "utf-8", errors="replace"
+            )
             if len(text) <= 300:
                 matches.append((curr.start_point[0] + 1, text))
         for child in reversed(curr.children):
@@ -208,6 +219,7 @@ def scan_repository_ast(repo_dir: str) -> list[dict]:
                             if 0 < line_no <= len(lines)
                             else call_text[:200]
                         )
+
                         algo_props: dict = {"primitive": primitive}
                         if mode:
                             algo_props["mode"] = mode
@@ -240,7 +252,10 @@ def scan_repository_ast(repo_dir: str) -> list[dict]:
                                     ]
                                 },
                                 "properties": [
-                                    {"name": "scanner:source", "value": "tree-sitter-ast"},
+                                    {
+                                        "name": "scanner:source",
+                                        "value": "tree-sitter-ast",
+                                    },
                                     {"name": "scanner:note", "value": note},
                                 ],
                             }
