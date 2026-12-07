@@ -11,10 +11,14 @@ jobs:
   process-queue:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-
     steps:
       - name: Checkout worker scripts
         uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Check scan queue
         id: queue-check
@@ -30,8 +34,7 @@ jobs:
             docker tag ghcr.io/cbomkit/cbomkit-theia:latest cbomkit-theia:local
           else
             echo "GHCR pull unavailable; building directly from GitHub..."
-            GH_HOST=github.com
-            docker build -t cbomkit-theia:local "https://${GH_HOST}/cbomkit/cbomkit-theia.git#main"
+            GH_HOST=github.com docker build -t cbomkit-theia:local "https://${GH_HOST}/cbomkit/cbomkit-theia.git#main"
           fi
           docker build -f Dockerfile.sonar-crypto -t sonarqube-crypto:local .
           docker pull sonarsource/sonar-scanner-cli:latest
