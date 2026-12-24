@@ -39,6 +39,12 @@ jobs:
           docker build -f Dockerfile.sonar-crypto -t sonarqube-crypto:local .
           docker pull sonarsource/sonar-scanner-cli:latest
 
+      - name: Install Syft and Trivy for Docker image scanning
+        if: steps.queue-check.outputs.has_jobs == 'true'
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
       - name: Process scan queue until empty
         if: steps.queue-check.outputs.has_jobs == 'true'
         env:

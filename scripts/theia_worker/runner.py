@@ -16,10 +16,12 @@ from scripts.theia_worker.cbom_processor import (
     enrich_cbom_pqc_status,
     filter_cbom_report,
 )
+from scripts.theia_worker.docker_scanner import scan_docker_image
 from scripts.theia_worker.sonar_crypto_scanner import (
     SonarCryptoSession,
     should_run_sonar_crypto,
 )
+from scripts.theia_worker.website_scanner import scan_website
 
 import glob
 
@@ -123,9 +125,100 @@ def write_step_summary(results: list[dict]) -> None:
             )
 
 
+def report_worker_failure(
+    server_url: str,
+    headers: dict[str, str],
+    scan_id: str,
+    target_type: str,
+    worker_id: str,
+    error_message: str,
+) -> None:
+    try:
+        requests.post(
+            f"{server_url}/api/scan/{urllib.parse.quote(scan_id, safe='')}/cbom",
+            json={
+                "status": "failed",
+                "targetType": target_type,
+                "workerId": worker_id,
+                "error": error_message[:500],
+            },
+            headers=headers,
+            timeout=30,
+        )
+    except Exception:
+        pass
+
+
+def process_non_repo_job(
+    *,
+    job: dict,
+    server_url: str,
+    headers: dict[str, str],
+    work_dir: str,
+    worker_id: str,
+    docker_scan_fn=scan_docker_image,
+    website_scan_fn=scan_website,
+    post_fn=requests.post,
+) -> tuple[str, str]:
+    """Executes a docker_image or website scan job and posts the result to /api/scan/:id/cbom."""
+    scan_id = str(job.get("scanId") or job.get("scan_id") or job.get("id") or "").strip()
+    target_type = str(job.get("targetType") or job.get("target_type") or "repo").strip().lower()
+    target_ref = str(
+        job.get("targetRef") or job.get("target_ref") or job.get("url") or job.get("repo_url") or job.get("repoUrl") or ""
+    ).strip()
+    scan_options = job.get("scanOptions") if isinstance(job.get("scanOptions"), dict) else {}
+
+    if target_type == "docker_image":
+        cbom_report, stats = docker_scan_fn(target_ref, work_dir)
+        resp = post_fn(
+            f"{server_url}/api/scan/{urllib.parse.quote(scan_id, safe='')}/cbom",
+            json={
+                "cbom": cbom_report,
+                "targetType": "docker_image",
+                "targetRef": target_ref,
+                "workerId": worker_id,
+            },
+            headers=headers,
+            timeout=60,
+        )
+        if not resp.ok:
+            return "FAILED_UPLOAD", f"HTTP {resp.status_code}: {redact(resp.text, '')}"
+        return (
+            "SUCCESS",
+            f"target=docker_image, components={stats['components']}, vulns={stats['vulnerabilities']}",
+        )
+
+    if target_type == "website":
+        scan_scope = str(scan_options.get("scanScope") or "full").strip().lower()
+        web_res = website_scan_fn(target_ref, scan_scope=scan_scope)
+        resp = post_fn(
+            f"{server_url}/api/scan/{urllib.parse.quote(scan_id, safe='')}/cbom",
+            json={
+                "cbom": web_res["cbom"],
+                "targetType": "website",
+                "targetRef": web_res["finalUrl"],
+                "tlsPosture": web_res["tlsPosture"],
+                "vulnerabilities": web_res["vulnerabilities"],
+                "workerId": worker_id,
+            },
+            headers=headers,
+            timeout=60,
+        )
+        if not resp.ok:
+            return "FAILED_UPLOAD", f"HTTP {resp.status_code}: {redact(resp.text, '')}"
+        tls = web_res["tlsPosture"]
+        return (
+            "SUCCESS",
+            f"target=website, tls={tls.get('protocol') or 'none'}, pqc={tls.get('pqcKeyExchangeSupported')}, vulns={len(web_res['vulnerabilities'])}",
+        )
+
+    return "FAILED_UNSUPPORTED_TARGET", f"Unsupported targetType '{target_type}'"
+
+
 def main() -> None:
     server_url = os.environ["CBOM_SERVER_URL"].rstrip("/")
     headers = {"X-API-Key": os.environ["CBOM_WORKER_TOKEN"]}
+    worker_id = os.environ.get("CBOM_WORKER_ID") or f"gha-theia-{os.environ.get('GITHUB_RUN_ID', 'local')}"
     results_csv = os.environ["RESULTS_CSV"]
     start_time = time.time()
     processed_count = 0
@@ -178,14 +271,43 @@ def main() -> None:
 
                 pickup_time = utc_now()
                 job = payload.get("scan") or payload.get("job") or payload
+                target_type = str(job.get("targetType") or job.get("target_type") or "repo").strip().lower()
                 repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl") or ""
+                target_ref = str(job.get("targetRef") or job.get("target_ref") or repo_url).strip()
                 branch = job.get("branch") or ""
                 scan_id = job.get("scanId") or job.get("scan_id") or job.get("id") or ""
                 gh_token = job.get("githubToken") or ""
 
-                if not repo_url or not scan_id:
+                if not target_ref or not scan_id:
                     log(f"No actionable scan in response: {payload}. Exiting.")
                     break
+
+                if target_type != "repo":
+                    log(f"Picked up {target_type} target {target_ref} (scan_id: {scan_id})")
+                    work_dir = tempfile.mkdtemp(prefix=f"scan-{scan_id}-")
+                    try:
+                        status, note = process_non_repo_job(
+                            job=job,
+                            server_url=server_url,
+                            headers=headers,
+                            work_dir=work_dir,
+                            worker_id=worker_id,
+                        )
+                        if status == "SUCCESS":
+                            processed_count += 1
+                            log(f"{target_type} scan complete: {note}")
+                        else:
+                            log(f"{target_type} scan failed ({status}): {note}")
+                            report_worker_failure(server_url, headers, scan_id, target_type, worker_id, note)
+                        record_result(target_ref, target_type, pickup_time, status, note)
+                    except Exception as exc:
+                        err_note = redact(str(exc), gh_token)
+                        log(f"Unexpected error processing {target_type} {target_ref}: {err_note}")
+                        report_worker_failure(server_url, headers, scan_id, target_type, worker_id, err_note)
+                        record_result(target_ref, target_type, pickup_time, "ERROR", err_note)
+                    finally:
+                        cleanup_scan_artifacts(work_dir)
+                    continue
 
                 repo_name = extract_repo_name(repo_url)
                 log(f"Picked up {repo_name} (scan_id: {scan_id}, branch: {branch or 'default'})")
@@ -200,7 +322,7 @@ def main() -> None:
                     clone_cmd = ["git", "clone", "--depth", "1"]
                     if branch:
                         clone_cmd += ["--branch", branch]
-                    clone_cmd += [clone_url, repo_dir]
+                    clone_cmd += ["--", clone_url, repo_dir]
 
                     clone_res = subprocess.run(
                         clone_cmd,
@@ -214,7 +336,7 @@ def main() -> None:
                     if clone_res.returncode != 0 and branch and "Remote branch" in clone_res.stderr:
                         log(f"Branch '{branch}' not found; retrying default branch...")
                         clone_res = subprocess.run(
-                            ["git", "clone", "--depth", "1", clone_url, repo_dir],
+                            ["git", "clone", "--depth", "1", "--", clone_url, repo_dir],
                             env=git_env,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,

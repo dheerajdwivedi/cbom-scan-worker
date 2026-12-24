@@ -28,10 +28,11 @@ def main() -> None:
 
     payload = json.loads(body)
     job = payload.get("scan") or payload.get("job") or payload
-    repo_url = job.get("url") or job.get("repo_url") or job.get("repoUrl")
+    target_type = str(job.get("targetType") or job.get("target_type") or "repo").strip().lower()
+    target_ref = job.get("targetRef") or job.get("target_ref") or job.get("url") or job.get("repo_url") or job.get("repoUrl")
     scan_id = job.get("scanId") or job.get("scan_id") or job.get("id")
 
-    if not repo_url or not scan_id:
+    if not target_ref or not scan_id:
         print("Queue response contains no actionable scan; ending workflow.")
         write_output("has_jobs", "false")
         return
@@ -42,7 +43,8 @@ def main() -> None:
     os.chmod(first_scan_file, 0o600)
 
     write_output("has_jobs", "true")
-    print(f"Claimed initial job {scan_id} ({repo_url}); proceeding to pull cbomkit-theia.")
+    write_output("target_type", target_type)
+    print(f"Claimed initial {target_type} job {scan_id} ({target_ref}); proceeding.")
 
 
 def write_output(key: str, value: str) -> None:
