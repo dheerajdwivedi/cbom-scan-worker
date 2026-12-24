@@ -19,6 +19,154 @@ DEFAULT_MAX_BODY_BYTES = 512_000
 PQC_GROUP_RE = re.compile(r"(mlkem|ml-kem|x25519mlkem768|kyber)", re.IGNORECASE)
 WEAK_CIPHER_RE = re.compile(r"(RC4|DES|3DES|MD5|NULL|EXPORT)", re.IGNORECASE)
 SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src=["']([^"']{1,512})["']""", re.IGNORECASE)
+LINK_HREF_RE = re.compile(r"""<link[^>]+href=["']([^"']{1,512})["']""", re.IGNORECASE)
+META_GENERATOR_RE = re.compile(
+    r"""<meta[^>]+name=["']generator["'][^>]+content=["']([^"']{1,160})["']|<meta[^>]+content=["']([^"']{1,160})["'][^>]+name=["']generator["']""",
+    re.IGNORECASE,
+)
+SERVER_TOKEN_RE = re.compile(r"""([A-Za-z][A-Za-z0-9._-]{1,40})(?:/([0-9]+(?:\.[0-9]+){0,3}))?""")
+
+MAX_TECH_PER_CATEGORY = 25
+
+# (name, category, version_regex_or_None)
+SERVER_SIGNATURES: list[tuple[str, str, re.Pattern[str]]] = [
+    ("Nginx", "web-server", re.compile(r"\bnginx(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("OpenResty", "web-server", re.compile(r"\bopenresty(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Apache HTTP Server", "web-server", re.compile(r"\bapache(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Cloudflare", "cloud", re.compile(r"\bcloudflare\b", re.IGNORECASE)),
+    ("Microsoft IIS", "web-server", re.compile(r"\bmicrosoft-iis(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Caddy", "web-server", re.compile(r"\bcaddy(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("LiteSpeed", "web-server", re.compile(r"\blitespeed(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Envoy", "web-server", re.compile(r"\benvoy(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Varnish", "cdn-waf", re.compile(r"\bvarnish(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("HAProxy", "web-server", re.compile(r"\bhaproxy(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Gunicorn", "web-server", re.compile(r"\bgunicorn(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Uvicorn", "web-server", re.compile(r"\buvicorn(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Werkzeug", "web-server", re.compile(r"\bwerkzeug(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Tomcat", "web-server", re.compile(r"\btomcat(?:/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Jetty", "web-server", re.compile(r"\bjetty(?:\(([0-9]+(?:\.[0-9]+){0,3})\)|/([0-9]+(?:\.[0-9]+){0,3}))?", re.IGNORECASE)),
+    ("Kestrel", "web-server", re.compile(r"\bkestrel\b", re.IGNORECASE)),
+    ("Vercel", "cloud", re.compile(r"\bvercel\b", re.IGNORECASE)),
+    ("Netlify", "cloud", re.compile(r"\bnetlify\b", re.IGNORECASE)),
+    ("Amazon S3", "cloud", re.compile(r"\bamazons3\b", re.IGNORECASE)),
+    ("AWS ELB", "cloud", re.compile(r"\bawselb(?:/([0-9]+(?:\.[0-9]+){0,2}))?", re.IGNORECASE)),
+    ("Google Frontend", "cloud", re.compile(r"\b(?:gws|gse|google frontend)\b", re.IGNORECASE)),
+    ("GitHub Pages", "cloud", re.compile(r"\bgithub\.com\b", re.IGNORECASE)),
+    ("Fly.io", "cloud", re.compile(r"\bfly/", re.IGNORECASE)),
+]
+
+# (header_name_lower, value_regex_or_None, name, bucket, category)
+HEADER_TECH_RULES: list[tuple[str, re.Pattern[str] | None, str, str, str]] = [
+    # Cloud providers & CDNs
+    ("cf-ray", None, "Cloudflare", "cloudProviders", "cloud"),
+    ("cf-cache-status", None, "Cloudflare", "cloudProviders", "cloud"),
+    ("cf-mitigated", None, "Cloudflare WAF", "systemComponents", "cdn-waf"),
+    ("x-amz-cf-id", None, "AWS CloudFront", "cloudProviders", "cloud"),
+    ("x-amz-request-id", None, "AWS", "cloudProviders", "cloud"),
+    ("x-amz-apigw-id", None, "AWS API Gateway", "cloudProviders", "cloud"),
+    ("x-amzn-requestid", None, "AWS", "cloudProviders", "cloud"),
+    ("x-amzn-trace-id", None, "AWS", "cloudProviders", "cloud"),
+    ("x-cloud-trace-context", None, "Google Cloud", "cloudProviders", "cloud"),
+    ("x-goog-generation", None, "Google Cloud Storage", "cloudProviders", "cloud"),
+    ("x-azure-ref", None, "Microsoft Azure", "cloudProviders", "cloud"),
+    ("x-ms-request-id", None, "Microsoft Azure", "cloudProviders", "cloud"),
+    ("x-arr-log-id", None, "Azure App Service", "cloudProviders", "cloud"),
+    ("x-vercel-id", None, "Vercel", "cloudProviders", "cloud"),
+    ("x-vercel-cache", None, "Vercel", "cloudProviders", "cloud"),
+    ("x-nf-request-id", None, "Netlify", "cloudProviders", "cloud"),
+    ("x-fastly-request-id", None, "Fastly", "cloudProviders", "cloud"),
+    ("x-akamai-transformed", None, "Akamai", "cloudProviders", "cloud"),
+    ("akamai-grn", None, "Akamai", "cloudProviders", "cloud"),
+    ("fly-request-id", None, "Fly.io", "cloudProviders", "cloud"),
+    ("x-render-origin-server", None, "Render", "cloudProviders", "cloud"),
+    ("x-github-request-id", None, "GitHub Pages", "cloudProviders", "cloud"),
+    ("x-railway-request-id", None, "Railway", "cloudProviders", "cloud"),
+    ("via", re.compile(r"vegur", re.IGNORECASE), "Heroku", "cloudProviders", "cloud"),
+    ("via", re.compile(r"cloudfront", re.IGNORECASE), "AWS CloudFront", "cloudProviders", "cloud"),
+    ("via", re.compile(r"google", re.IGNORECASE), "Google Cloud", "cloudProviders", "cloud"),
+    ("via", re.compile(r"varnish", re.IGNORECASE), "Varnish", "webServers", "cdn-waf"),
+    ("x-varnish", None, "Varnish", "webServers", "cdn-waf"),
+    ("x-envoy-upstream-service-time", None, "Envoy", "webServers", "web-server"),
+    ("x-kong-proxy-latency", None, "Kong API Gateway", "systemComponents", "other"),
+    ("x-sucuri-id", None, "Sucuri WAF", "systemComponents", "cdn-waf"),
+    ("x-iinfo", None, "Imperva WAF", "systemComponents", "cdn-waf"),
+    # Languages & frameworks
+    ("x-aspnet-version", None, "ASP.NET", "frameworks", "framework"),
+    ("x-aspnetmvc-version", None, "ASP.NET MVC", "frameworks", "framework"),
+    ("x-nextjs-cache", None, "Next.js", "frameworks", "framework"),
+    ("x-remix-response", None, "Remix", "frameworks", "framework"),
+    ("x-drupal-cache", None, "Drupal", "frameworks", "framework"),
+    ("x-shopify-stage", None, "Shopify", "frameworks", "framework"),
+    ("x-wix-request-id", None, "Wix", "frameworks", "framework"),
+    ("x-ghost-cache-status", None, "Ghost", "frameworks", "framework"),
+    ("x-magento-cache-debug", None, "Magento", "frameworks", "framework"),
+    ("x-pingback", re.compile(r"xmlrpc\.php", re.IGNORECASE), "WordPress", "frameworks", "framework"),
+]
+
+# (cookie_name_regex, name, bucket, category)
+COOKIE_TECH_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
+    (re.compile(r"^phpsessid$", re.IGNORECASE), "PHP", "languages", "language"),
+    (re.compile(r"^jsessionid$", re.IGNORECASE), "Java", "languages", "language"),
+    (re.compile(r"^asp\.net_sessionid$", re.IGNORECASE), "C# / .NET", "languages", "language"),
+    (re.compile(r"^\.aspnetcore\.", re.IGNORECASE), "ASP.NET Core", "frameworks", "framework"),
+    (re.compile(r"^connect\.sid$", re.IGNORECASE), "Node.js / Express", "languages", "language"),
+    (re.compile(r"^laravel_session$", re.IGNORECASE), "Laravel", "frameworks", "framework"),
+    (re.compile(r"^_rails_session$", re.IGNORECASE), "Ruby on Rails", "frameworks", "framework"),
+    (re.compile(r"^awsalb(?:cors)?$", re.IGNORECASE), "AWS ELB", "cloudProviders", "cloud"),
+    (re.compile(r"^arraffinity(?:samesite)?$", re.IGNORECASE), "Microsoft Azure", "cloudProviders", "cloud"),
+    (re.compile(r"^__cf_bm$", re.IGNORECASE), "Cloudflare", "cloudProviders", "cloud"),
+    (re.compile(r"^incap_ses_", re.IGNORECASE), "Imperva WAF", "systemComponents", "cdn-waf"),
+]
+
+# (body/url regex, name, bucket, category, evidence)
+HTML_TECH_RULES: list[tuple[re.Pattern[str], str, str, str, str]] = [
+    # Frameworks & CMS
+    (re.compile(r"__NEXT_DATA__|/_next/static/", re.IGNORECASE), "Next.js", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"__NUXT__|/_nuxt/", re.IGNORECASE), "Nuxt.js", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"data-reactroot|data-reactid|__REACT_DEVTOOLS", re.IGNORECASE), "React", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"\bng-version=|<\s*app-root\b", re.IGNORECASE), "Angular", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"data-v-[0-9a-f]{6,8}|__VUE__", re.IGNORECASE), "Vue.js", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"__sveltekit|data-sveltekit", re.IGNORECASE), "SvelteKit", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"<astro-island\b", re.IGNORECASE), "Astro", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"__remixContext", re.IGNORECASE), "Remix", "frameworks", "framework", "HTML marker"),
+    (re.compile(r'id=["\']___gatsby["\']', re.IGNORECASE), "Gatsby", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"/wp-content/|/wp-includes/", re.IGNORECASE), "WordPress", "frameworks", "framework", "HTML asset path"),
+    (re.compile(r"cdn\.shopify\.com", re.IGNORECASE), "Shopify", "frameworks", "framework", "Asset URL"),
+    (re.compile(r"static\.parastorage\.com", re.IGNORECASE), "Wix", "frameworks", "framework", "Asset URL"),
+    (re.compile(r"static1\.squarespace\.com", re.IGNORECASE), "Squarespace", "frameworks", "framework", "Asset URL"),
+    (re.compile(r"data-wf-site=|website-files\.com", re.IGNORECASE), "Webflow", "frameworks", "framework", "HTML marker"),
+    (re.compile(r"csrfmiddlewaretoken", re.IGNORECASE), "Django", "frameworks", "framework", "HTML form token"),
+    (re.compile(r"tailwindcss|cdn\.tailwindcss\.com", re.IGNORECASE), "Tailwind CSS", "frameworks", "framework", "HTML asset"),
+    # Cloud assets
+    (re.compile(r"cloudfront\.net", re.IGNORECASE), "AWS CloudFront", "cloudProviders", "cloud", "Asset URL"),
+    (re.compile(r"amazonaws\.com", re.IGNORECASE), "AWS", "cloudProviders", "cloud", "Asset URL"),
+    (re.compile(r"storage\.googleapis\.com", re.IGNORECASE), "Google Cloud Storage", "cloudProviders", "cloud", "Asset URL"),
+    (re.compile(r"blob\.core\.windows\.net|azureedge\.net", re.IGNORECASE), "Microsoft Azure", "cloudProviders", "cloud", "Asset URL"),
+    (re.compile(r"cloudflareinsights\.com", re.IGNORECASE), "Cloudflare", "cloudProviders", "cloud", "Script URL"),
+    # Other system components
+    (re.compile(r"googletagmanager\.com", re.IGNORECASE), "Google Tag Manager", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"google-analytics\.com|gtag\(", re.IGNORECASE), "Google Analytics", "systemComponents", "analytics", "Script/HTML"),
+    (re.compile(r"plausible\.io", re.IGNORECASE), "Plausible Analytics", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"posthog\.com", re.IGNORECASE), "PostHog", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"cdn\.segment\.com", re.IGNORECASE), "Segment", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"mixpanel\.com", re.IGNORECASE), "Mixpanel", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"hotjar\.com", re.IGNORECASE), "Hotjar", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"clarity\.ms", re.IGNORECASE), "Microsoft Clarity", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"sentry\.io|browser\.sentry-cdn\.com", re.IGNORECASE), "Sentry", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"datadoghq-browser-agent", re.IGNORECASE), "Datadog RUM", "systemComponents", "analytics", "Script URL"),
+    (re.compile(r"js\.stripe\.com", re.IGNORECASE), "Stripe", "systemComponents", "payment", "Script URL"),
+    (re.compile(r"paypal\.com/sdk", re.IGNORECASE), "PayPal", "systemComponents", "payment", "Script URL"),
+    (re.compile(r"checkout\.razorpay\.com", re.IGNORECASE), "Razorpay", "systemComponents", "payment", "Script URL"),
+    (re.compile(r"google\.com/recaptcha", re.IGNORECASE), "reCAPTCHA", "systemComponents", "cdn-waf", "Script URL"),
+    (re.compile(r"hcaptcha\.com", re.IGNORECASE), "hCaptcha", "systemComponents", "cdn-waf", "Script URL"),
+    (re.compile(r"challenges\.cloudflare\.com/turnstile", re.IGNORECASE), "Cloudflare Turnstile", "systemComponents", "cdn-waf", "Script URL"),
+    (re.compile(r"auth0\.com", re.IGNORECASE), "Auth0", "systemComponents", "auth", "HTML/Script URL"),
+    (re.compile(r"clerk\.accounts\.dev|clerk\.com", re.IGNORECASE), "Clerk", "systemComponents", "auth", "Script URL"),
+    (re.compile(r"supabase\.co", re.IGNORECASE), "Supabase", "systemComponents", "auth", "HTML/Script URL"),
+    (re.compile(r"widget\.intercom\.io", re.IGNORECASE), "Intercom", "systemComponents", "other", "Script URL"),
+    (re.compile(r"zdassets\.com", re.IGNORECASE), "Zendesk", "systemComponents", "other", "Script URL"),
+    (re.compile(r"fonts\.googleapis\.com", re.IGNORECASE), "Google Fonts", "systemComponents", "other", "Stylesheet URL"),
+]
 
 SECURITY_HEADERS_SPEC: list[tuple[str, bool, str]] = [
     ("Strict-Transport-Security", True, "Enable HSTS with max-age=31536000; includeSubDomains."),
@@ -35,8 +183,12 @@ JS_LIBRARY_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("jquery", "pkg:npm/jquery", re.compile(r"jquery(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
     ("bootstrap", "pkg:npm/bootstrap", re.compile(r"bootstrap(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
     ("lodash", "pkg:npm/lodash", re.compile(r"lodash(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
-    ("vue", "pkg:npm/vue", re.compile(r"vue(?:[@/-])([0-9]+\.[0-9]+\.[0-9]+)", re.IGNORECASE)),
-    ("angular", "pkg:npm/@angular/core", re.compile(r"angular(?:[@/-])([0-9]+\.[0-9]+\.[0-9]+)", re.IGNORECASE)),
+    ("vue", "pkg:npm/vue", re.compile(r"vue(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
+    ("angular", "pkg:npm/@angular/core", re.compile(r"angular(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
+    ("axios", "pkg:npm/axios", re.compile(r"axios(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
+    ("d3", "pkg:npm/d3", re.compile(r"\bd3(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
+    ("moment", "pkg:npm/moment", re.compile(r"moment(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
+    ("chart.js", "pkg:npm/chart.js", re.compile(r"chart\.js(?:[@/-])([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)),
 ]
 
 
@@ -101,24 +253,53 @@ def _default_inspect_tls(
         return None
     port = parsed_url.port or 443
     hostname = parsed_url.hostname or ""
+
+    # Try verified TLS handshake first so Python populates getpeercert()
+    try:
+        verified_ctx = ssl.create_default_context()
+        verified_ctx.check_hostname = True
+        verified_ctx.verify_mode = ssl.CERT_REQUIRED
+        with socket.create_connection((pinned_ip, port), timeout=timeout_sec) as raw_sock:
+            with verified_ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
+                cipher = tls_sock.cipher() or (None, None, None)
+                protocol = tls_sock.version()
+                cert_dict = _extract_cert_info(tls_sock.getpeercert(), hostname)
+                return {
+                    "protocol": protocol,
+                    "cipherSuite": cipher[0],
+                    "cipherVersion": cipher[1],
+                    "keyExchangeGroup": None,
+                    "certificate": cert_dict,
+                }
+    except ssl.SSLCertVerificationError as verify_err:
+        reason = str(verify_err).lower()
+        fallback_expired = "expired" in reason
+        fallback_self_signed = "self signed" in reason or "self-signed" in reason
+    except Exception:
+        fallback_expired = False
+        fallback_self_signed = False
+
+    # Fallback without verification so we still capture protocol/cipher details
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-
     with socket.create_connection((pinned_ip, port), timeout=timeout_sec) as raw_sock:
         with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
             cipher = tls_sock.cipher() or (None, None, None)
             protocol = tls_sock.version()
             cert_dict = _extract_cert_info(tls_sock.getpeercert(), hostname)
-            # Python's ssl exposes negotiated curve/group only on some builds
-            key_group = None
-            if hasattr(tls_sock, "shared_ciphers"):
-                key_group = None
+            if cert_dict is None and (fallback_expired or fallback_self_signed):
+                cert_dict = {
+                    "subject": hostname,
+                    "issuer": hostname if fallback_self_signed else "",
+                    "expired": fallback_expired,
+                    "selfSigned": fallback_self_signed,
+                }
             return {
                 "protocol": protocol,
                 "cipherSuite": cipher[0],
                 "cipherVersion": cipher[1],
-                "keyExchangeGroup": key_group,
+                "keyExchangeGroup": None,
                 "certificate": cert_dict,
             }
 
@@ -193,6 +374,177 @@ def _audit_security_headers(headers: dict[str, str], is_https: bool) -> list[dic
                 }
             )
     return checks
+
+
+def _add_tech_item(
+    buckets: dict[str, dict[str, dict]],
+    bucket: str,
+    name: str,
+    category: str,
+    evidence: str,
+    version: str | None = None,
+) -> None:
+    target = buckets[bucket]
+    key = name.lower()
+    if key in target:
+        if version and not target[key].get("version"):
+            target[key]["version"] = version[:32]
+        return
+    if len(target) >= MAX_TECH_PER_CATEGORY:
+        return
+    item: dict = {
+        "name": name[:80],
+        "category": category,
+        "evidence": evidence[:80],
+    }
+    if version:
+        item["version"] = version[:32]
+    target[key] = item
+
+
+def _detect_tech_stack(html: str, headers: dict[str, str], final_url: str = "") -> dict[str, list[dict]]:
+    """Infers languages, frameworks, cloud providers, web servers, and other system components."""
+    buckets: dict[str, dict[str, dict]] = {
+        "languages": {},
+        "frameworks": {},
+        "cloudProviders": {},
+        "webServers": {},
+        "systemComponents": {},
+    }
+    lower_headers = {k.lower(): str(v) for k, v in (headers or {}).items()}
+
+    # 1. Server header
+    server_hdr = lower_headers.get("server", "").strip()
+    if server_hdr:
+        matched_server = False
+        for name, category, pattern in SERVER_SIGNATURES:
+            m = pattern.search(server_hdr)
+            if m:
+                matched_server = True
+                version = next((g for g in m.groups() if g), None) if m.groups() else None
+                bucket = "cloudProviders" if category == "cloud" else "webServers"
+                _add_tech_item(buckets, bucket, name, category, "Server header", version)
+        if not matched_server:
+            tok = SERVER_TOKEN_RE.search(server_hdr)
+            if tok:
+                _add_tech_item(buckets, "webServers", tok.group(1), "web-server", "Server header", tok.group(2))
+        if re.search(r"gunicorn|uvicorn|werkzeug", server_hdr, re.IGNORECASE):
+            _add_tech_item(buckets, "languages", "Python", "language", "Server header")
+        if re.search(r"puma|unicorn|webrick|phusion passenger", server_hdr, re.IGNORECASE):
+            _add_tech_item(buckets, "languages", "Ruby", "language", "Server header")
+        if re.search(r"tomcat|jetty|undertow|glassfish", server_hdr, re.IGNORECASE):
+            _add_tech_item(buckets, "languages", "Java", "language", "Server header")
+        if re.search(r"microsoft-iis|kestrel", server_hdr, re.IGNORECASE):
+            _add_tech_item(buckets, "languages", "C# / .NET", "language", "Server header")
+
+    # 2. X-Powered-By header
+    powered_by = lower_headers.get("x-powered-by", "").strip()
+    if powered_by:
+        pb_lower = powered_by.lower()
+        ver_m = re.search(r"([0-9]+(?:\.[0-9]+){0,3})", powered_by)
+        ver = ver_m.group(1) if ver_m else None
+        if "php" in pb_lower:
+            _add_tech_item(buckets, "languages", "PHP", "language", "X-Powered-By header", ver)
+        elif "express" in pb_lower:
+            _add_tech_item(buckets, "frameworks", "Express", "framework", "X-Powered-By header", ver)
+            _add_tech_item(buckets, "languages", "Node.js", "language", "X-Powered-By header")
+        elif "next.js" in pb_lower:
+            _add_tech_item(buckets, "frameworks", "Next.js", "framework", "X-Powered-By header", ver)
+            _add_tech_item(buckets, "languages", "Node.js", "language", "X-Powered-By header")
+        elif "asp.net" in pb_lower:
+            _add_tech_item(buckets, "frameworks", "ASP.NET", "framework", "X-Powered-By header", ver)
+            _add_tech_item(buckets, "languages", "C# / .NET", "language", "X-Powered-By header")
+        elif "servlet" in pb_lower or "jsp" in pb_lower:
+            _add_tech_item(buckets, "languages", "Java", "language", "X-Powered-By header", ver)
+        elif "passenger" in pb_lower:
+            _add_tech_item(buckets, "languages", "Ruby", "language", "X-Powered-By header", ver)
+        elif "nuxt" in pb_lower:
+            _add_tech_item(buckets, "frameworks", "Nuxt.js", "framework", "X-Powered-By header", ver)
+            _add_tech_item(buckets, "languages", "Node.js", "language", "X-Powered-By header")
+        elif "fastify" in pb_lower or "nestjs" in pb_lower or "koa" in pb_lower:
+            _add_tech_item(buckets, "frameworks", powered_by[:60], "framework", "X-Powered-By header", ver)
+            _add_tech_item(buckets, "languages", "Node.js", "language", "X-Powered-By header")
+        else:
+            _add_tech_item(buckets, "frameworks", powered_by[:60], "framework", "X-Powered-By header", ver)
+
+    # 3. Other HTTP headers (cloud, CDN, WAF, framework hints)
+    for hdr_name, val_re, name, bucket, category in HEADER_TECH_RULES:
+        val = lower_headers.get(hdr_name)
+        if not val:
+            continue
+        if val_re is None or val_re.search(val):
+            _add_tech_item(buckets, bucket, name, category, f"{hdr_name} header")
+
+    # 4. Set-Cookie names ONLY (never persist cookie values)
+    set_cookie_raw = lower_headers.get("set-cookie", "")
+    if set_cookie_raw:
+        cookie_names = [m.group(1) for m in re.finditer(r"(?:^|[,\n]\s*)([A-Za-z0-9._-]+)=", set_cookie_raw)]
+        for cname in cookie_names:
+            for c_re, name, bucket, category in COOKIE_TECH_RULES:
+                if c_re.search(cname):
+                    _add_tech_item(buckets, bucket, name, category, "Set-Cookie name")
+
+    # 5. HTML meta generator
+    html_sample = (html or "")[:200_000]
+    for m in META_GENERATOR_RE.finditer(html_sample):
+        gen = (m.group(1) or m.group(2) or "").strip()
+        if not gen:
+            continue
+        ver_m = re.search(r"([0-9]+(?:\.[0-9]+){0,3})", gen)
+        ver = ver_m.group(1) if ver_m else None
+        gen_name = re.split(r"\s+[0-9]", gen, maxsplit=1)[0].strip()[:60]
+        if gen_name:
+            _add_tech_item(buckets, "frameworks", gen_name, "framework", "meta generator", ver)
+
+    # 6. HTML markers, script srcs, link hrefs, and final URL
+    asset_urls = [final_url] if final_url else []
+    for m in SCRIPT_SRC_RE.finditer(html_sample):
+        asset_urls.append(m.group(1))
+        if len(asset_urls) > 120:
+            break
+    for m in LINK_HREF_RE.finditer(html_sample):
+        asset_urls.append(m.group(1))
+        if len(asset_urls) > 200:
+            break
+    search_blob = "\n".join(asset_urls) + "\n" + html_sample
+    for pattern, name, bucket, category, evidence in HTML_TECH_RULES:
+        if pattern.search(search_blob):
+            _add_tech_item(buckets, bucket, name, category, evidence)
+
+    # 7. Enrich JS library versions into frameworks
+    for m in SCRIPT_SRC_RE.finditer(html_sample):
+        src = m.group(1)
+        for name, _purl, pattern in JS_LIBRARY_PATTERNS:
+            lm = pattern.search(src)
+            if lm:
+                _add_tech_item(buckets, "frameworks", name.capitalize() if name != "chart.js" else "Chart.js", "framework", "script src", lm.group(1))
+
+    return {k: list(v.values()) for k, v in buckets.items()}
+
+
+def _tech_stack_to_cbom_components(tech_stack: dict[str, list[dict]], existing_names: set[str]) -> list[dict]:
+    comps: list[dict] = []
+    for bucket, items in tech_stack.items():
+        for item in items:
+            name = item["name"]
+            if name.lower() in existing_names:
+                continue
+            existing_names.add(name.lower())
+            slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-") or "component"
+            comp_type = "framework" if bucket == "frameworks" else "application"
+            comp: dict = {
+                "type": comp_type,
+                "bom-ref": f"tech:{item['category']}:{slug}",
+                "name": name,
+                "properties": [
+                    {"name": "cbom:category", "value": item["category"]},
+                    {"name": "cbom:source", "value": item["evidence"]},
+                ],
+            }
+            if item.get("version"):
+                comp["version"] = item["version"]
+            comps.append(comp)
+    return comps
 
 
 def _extract_js_sbom_components(html: str, headers: dict[str, str]) -> list[dict]:
@@ -428,8 +780,13 @@ def scan_website(
                 }
             )
 
+    tech_stack = _detect_tech_stack(response.get("body") or "", headers_lower, final_url)
+
     if scan_scope in {"full", "sbom_only"}:
-        components.extend(_extract_js_sbom_components(response.get("body") or "", headers_lower))
+        js_comps = _extract_js_sbom_components(response.get("body") or "", headers_lower)
+        components.extend(js_comps)
+        existing_names = {str(c.get("name") or "").lower() for c in js_comps}
+        components.extend(_tech_stack_to_cbom_components(tech_stack, existing_names))
 
     cbom = {
         "bomFormat": "CycloneDX",
@@ -454,6 +811,7 @@ def scan_website(
         "pqcKeyExchangeSupported": pqc_supported,
         **({"pqcKeyExchangeGroup": kex_group} if pqc_supported else {}),
         "headers": header_checks,
+        "techStack": tech_stack,
         "redirectsFollowed": redirects_followed,
         "finalUrl": final_url,
         "statusCode": response.get("statusCode"),
@@ -465,5 +823,6 @@ def scan_website(
         "finalUrl": final_url,
         "cbom": cbom,
         "tlsPosture": tls_posture,
+        "techStack": tech_stack,
         "vulnerabilities": vulns,
     }

@@ -28,7 +28,7 @@ jobs:
         run: python3 -m scripts.theia_worker.queue_check
 
       - name: Pull cbomkit-theia and prepare SonarQube cryptography images
-        if: steps.queue-check.outputs.has_jobs == 'true'
+        if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'repo'
         run: |
           if docker pull ghcr.io/cbomkit/cbomkit-theia:latest; then
             docker tag ghcr.io/cbomkit/cbomkit-theia:latest cbomkit-theia:local
@@ -40,21 +40,28 @@ jobs:
           docker pull sonarsource/sonar-scanner-cli:latest
 
       - name: Install Syft and Trivy for Docker image scanning
-        if: steps.queue-check.outputs.has_jobs == 'true'
+        if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'docker_image'
         run: |
           curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
           curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Install Python dependencies (repo)
+        if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'repo'
+        run: pip install -q requests tree-sitter tree-sitter-language-pack
+
+      - name: Install Python dependencies (lightweight)
+        if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type != 'repo'
+        run: pip install -q requests
 
       - name: Process scan queue until empty
         if: steps.queue-check.outputs.has_jobs == 'true'
         env:
           CBOM_SERVER_URL: ${{ secrets.CBOM_SERVER_URL }}
           CBOM_WORKER_TOKEN: ${{ secrets.CBOM_WORKER_TOKEN }}
+          CBOM_INITIAL_TARGET_TYPE: ${{ steps.queue-check.outputs.target_type }}
           FIRST_SCAN_FILE: ${{ runner.temp }}/first-scan.json
           RESULTS_CSV: ${{ github.workspace }}/scan-results.csv
-        run: |
-          pip install -q requests tree-sitter tree-sitter-language-pack
-          python3 -u -m scripts.theia_worker.runner
+        run: python3 -u -m scripts.theia_worker.runner
 
       - name: Upload scan results log
         if: always() && steps.queue-check.outputs.has_jobs == 'true'
@@ -65,7 +72,7 @@ jobs:
           retention-days: 30
 
       - name: Prune unused Docker images and volumes
-        if: always() && steps.queue-check.outputs.has_jobs == 'true'
+        if: always() && steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type != 'website'
         run: |
           rm -rf /tmp/scan-*
           docker image prune -a -f || true

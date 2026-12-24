@@ -299,6 +299,44 @@ class TestRunnerHelpersAndContract(unittest.TestCase):
             )
             self.assertEqual(status_u, "FAILED_UNSUPPORTED_TARGET")
 
+    def test_ensure_target_runtime_skips_unneeded_tools(self):
+        calls = []
+
+        class FakeProc:
+            returncode = 0
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return FakeProc()
+
+        # website never installs or invokes Docker/pip/syft/trivy
+        runner.ensure_target_runtime("website", run_cmd=fake_run)
+        self.assertEqual(calls, [])
+
+        # docker_image skips install when both tools exist
+        with mock.patch("shutil.which", return_value="/usr/local/bin/tool"):
+            runner.ensure_target_runtime("docker_image", run_cmd=fake_run)
+        self.assertEqual(calls, [])
+
+        # docker_image installs only missing trivy when syft is already present
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/local/bin/syft" if name == "syft" else None):
+            runner.ensure_target_runtime("docker_image", run_cmd=fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("trivy", calls[0][2])
+
+        # cleanup_scan_artifacts skips docker prune when prune_docker=False
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("subprocess.run") as sub_run:
+            runner.cleanup_scan_artifacts(tmp, prune_docker=False)
+            sub_run.assert_not_called()
+
+    def test_workflow_gates_setup_steps_by_target_type(self):
+        wf_path = REPO_ROOT / ".github" / "workflows" / "cbomkit-theia-scan-worker.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("steps.queue-check.outputs.target_type == 'repo'", wf_text)
+        self.assertIn("steps.queue-check.outputs.target_type == 'docker_image'", wf_text)
+        self.assertIn("steps.queue-check.outputs.target_type != 'website'", wf_text)
+        self.assertIn("CBOM_INITIAL_TARGET_TYPE", wf_text)
+
 
 class TestTargetValidators(unittest.TestCase):
     def test_blocks_ssrf_hosts_and_validates_website_urls(self):
@@ -455,6 +493,68 @@ class TestWebsiteScanner(unittest.TestCase):
         self.assertEqual(res["vulnerabilities"], [])
         self.assertEqual(res["cbom"]["specVersion"], "1.6")
         self.assertTrue(any(c.get("name") == "react" for c in res["cbom"]["components"]))
+
+    def test_detects_tech_stack_languages_frameworks_cloud_and_system_components(self):
+        secret_cookie_value = "SUPER_SECRET_SESSION_VALUE_DO_NOT_LEAK"
+        res = website_scanner.scan_website(
+            "https://app.example.com/",
+            dns_lookup=lambda _h: ["93.184.216.34"],
+            inspect_tls=lambda _u, _ip, _t: {
+                "protocol": "TLSv1.3",
+                "cipherSuite": "TLS_AES_256_GCM_SHA384",
+                "keyExchangeGroup": "X25519MLKEM768",
+                "certificate": {
+                    "subject": "app.example.com",
+                    "issuer": "Let's Encrypt",
+                    "daysUntilExpiry": 90,
+                    "expired": False,
+                    "selfSigned": False,
+                },
+            },
+            fetch_page=lambda _u, _ip, _t, _m: {
+                "statusCode": 200,
+                "headers": {
+                    "Server": "nginx/1.25.3",
+                    "X-Powered-By": "Express",
+                    "CF-Ray": "abc123-SIN",
+                    "X-Amz-Cf-Id": "xyz789",
+                    "Set-Cookie": f"PHPSESSID={secret_cookie_value}; HttpOnly; Secure",
+                },
+                "body": """
+                <html>
+                  <head>
+                    <meta name="generator" content="WordPress 6.6.1" />
+                    <script src="/_next/static/chunks/app.js"></script>
+                    <script src="https://cdn.example.com/react-18.3.1.min.js"></script>
+                    <script src="https://www.googletagmanager.com/gtag/js?id=G-123"></script>
+                    <script src="https://js.stripe.com/v3/"></script>
+                    <script src="https://browser.sentry-cdn.com/7.0.0/bundle.min.js"></script>
+                    <script src="https://www.google.com/recaptcha/api.js"></script>
+                  </head>
+                  <body><div id="__NEXT_DATA__"></div></body>
+                </html>
+                """,
+            },
+        )
+        stack = res["tlsPosture"]["techStack"]
+        lang_names = {i["name"] for i in stack["languages"]}
+        fw_names = {i["name"] for i in stack["frameworks"]}
+        cloud_names = {i["name"] for i in stack["cloudProviders"]}
+        srv_map = {i["name"]: i.get("version") for i in stack["webServers"]}
+        sys_names = {i["name"] for i in stack["systemComponents"]}
+
+        self.assertTrue({"Node.js", "PHP"}.issubset(lang_names))
+        self.assertTrue({"Express", "Next.js", "WordPress", "React"}.issubset(fw_names))
+        self.assertTrue({"Cloudflare", "AWS CloudFront"}.issubset(cloud_names))
+        self.assertEqual(srv_map.get("Nginx"), "1.25.3")
+        self.assertTrue({"Google Tag Manager", "Stripe", "Sentry", "reCAPTCHA"}.issubset(sys_names))
+
+        # Ensure cookie secret value is NEVER persisted anywhere in the output
+        self.assertNotIn(secret_cookie_value, json.dumps(res))
+
+        # Ensure tech stack items are emitted into CycloneDX components
+        comp_names = {c.get("name") for c in res["cbom"]["components"]}
+        self.assertTrue({"Cloudflare", "Nginx", "Stripe", "Next.js"}.issubset(comp_names))
 
     def test_flags_weak_tls_expired_cert_and_blocks_ssrf_redirects_and_rebinding(self):
         weak = website_scanner.scan_website(
