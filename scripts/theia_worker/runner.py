@@ -73,6 +73,69 @@ def _has_docker_image(image_ref: str) -> bool:
     return res.returncode == 0
 
 
+MAX_REPO_SBOM_COMPONENTS = 500
+
+
+def generate_repo_sbom_components(
+    repo_dir: str,
+    work_dir: str,
+    *,
+    max_components: int = MAX_REPO_SBOM_COMPONENTS,
+    run_cmd=subprocess.run,
+) -> tuple[list[dict], str]:
+    """Runs Syft against a cloned repository directory and returns deduplicated CycloneDX software components."""
+    sbom_path = os.path.join(work_dir, "repo-sbom.cdx.json")
+    try:
+        res = run_cmd(
+            ["syft", f"dir:{repo_dir}", "-o", f"cyclonedx-json={sbom_path}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=180,
+        )
+    except FileNotFoundError:
+        return [], "sbom=skipped (syft not installed)"
+    except Exception as exc:
+        return [], f"sbom=error ({redact(str(exc), '')[:80]})"
+
+    if res.returncode != 0:
+        err = redact(res.stderr or res.stdout, "")[:80]
+        return [], f"sbom=failed ({err or f'exit {res.returncode}'})"
+
+    try:
+        with open(sbom_path, encoding="utf-8") as sf:
+            syft_doc = json.load(sf)
+    except Exception as exc:
+        return [], f"sbom=error ({redact(str(exc), '')[:80]})"
+
+    raw_components = syft_doc.get("components") if isinstance(syft_doc, dict) else []
+    if not isinstance(raw_components, list):
+        return [], "sbom=0"
+
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for comp in raw_components:
+        if not isinstance(comp, dict):
+            continue
+        comp_type = str(comp.get("type") or "").lower()
+        if comp_type in {"cryptographic-asset", "crypto"}:
+            continue
+        name = str(comp.get("name") or "").strip()
+        if not name:
+            continue
+        version = str(comp.get("version") or "").strip()
+        purl = str(comp.get("purl") or "").strip()
+        key = purl or str(comp.get("bom-ref") or "").strip() or f"{name.lower()}@{version.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(comp)
+        if len(kept) >= max_components:
+            break
+
+    return kept, f"sbom={len(kept)}"
+
+
 def ensure_target_runtime(target_type: str, *, run_cmd=subprocess.run) -> None:
     """Ensures tools required for the given target_type are available, installing lazily only if missing."""
     if target_type == "website":
@@ -98,6 +161,12 @@ def ensure_target_runtime(target_type: str, *, run_cmd=subprocess.run) -> None:
         if not _has_python_module("tree_sitter") or not _has_python_module("tree_sitter_language_pack"):
             log("Installing tree-sitter dependencies on demand for repo job...")
             run_cmd(["pip", "install", "-q", "tree-sitter", "tree-sitter-language-pack"], check=True)
+        if not shutil.which("syft"):
+            log("Syft not pre-installed for repo SBOM generation; installing on demand...")
+            run_cmd(
+                ["sh", "-c", "curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin"],
+                check=True,
+            )
         if not _has_docker_image("cbomkit-theia:local"):
             log("cbomkit-theia:local image not pre-loaded; pulling on demand for repo job...")
             pull = run_cmd(["docker", "pull", "ghcr.io/cbomkit/cbomkit-theia:latest"])
@@ -477,6 +546,10 @@ def main() -> None:
                 ast_components = scan_repository_ast(repo_dir)
                 cbom_report["components"].extend(ast_components)
 
+                sbom_components, sbom_note = generate_repo_sbom_components(repo_dir, work_dir)
+                if sbom_components:
+                    cbom_report["components"].extend(sbom_components)
+
                 cbom_report, filtered_count = filter_cbom_report(cbom_report)
                 cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
                 cbom_report, pqc_counts = enrich_cbom_pqc_status(cbom_report)
@@ -485,7 +558,7 @@ def main() -> None:
                 log(
                     f"Scan complete for {repo_name}: "
                     f"components={components_count} "
-                    f"({sonar_note}, ast={len(ast_components)}, filtered={filtered_count}, deduped={merged_count}, "
+                    f"({sonar_note}, ast={len(ast_components)}, {sbom_note}, filtered={filtered_count}, deduped={merged_count}, "
                     f"safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']})"
                 )
 
@@ -512,7 +585,7 @@ def main() -> None:
                     effective_branch,
                     pickup_time,
                     "SUCCESS",
-                    f"components={components_count}, {sonar_note}, ast={len(ast_components)}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
+                    f"components={components_count}, {sonar_note}, ast={len(ast_components)}, {sbom_note}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
                 )
 
             except Exception as exc:

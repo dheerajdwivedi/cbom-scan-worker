@@ -337,6 +337,74 @@ class TestRunnerHelpersAndContract(unittest.TestCase):
         self.assertIn("steps.queue-check.outputs.target_type != 'website'", wf_text)
         self.assertIn("CBOM_INITIAL_TARGET_TYPE", wf_text)
 
+    def test_generate_repo_sbom_components_dedupes_and_handles_failures(self):
+        syft_doc = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "components": [
+                {
+                    "type": "library",
+                    "bom-ref": "pkg:npm/express@4.19.2",
+                    "name": "express",
+                    "version": "4.19.2",
+                    "purl": "pkg:npm/express@4.19.2",
+                },
+                {
+                    "type": "library",
+                    "bom-ref": "pkg:npm/express@4.19.2",
+                    "name": "express",
+                    "version": "4.19.2",
+                    "purl": "pkg:npm/express@4.19.2",
+                },
+                {
+                    "type": "cryptographic-asset",
+                    "bom-ref": "crypto:ignored",
+                    "name": "AES-256-GCM",
+                },
+                {
+                    "type": "library",
+                    "bom-ref": "pkg:pypi/requests@2.32.3",
+                    "name": "requests",
+                    "version": "2.32.3",
+                    "purl": "pkg:pypi/requests@2.32.3",
+                },
+            ],
+        }
+
+        class FakeProc:
+            def __init__(self, code=0, stdout="", stderr=""):
+                self.returncode = code
+                self.stdout = stdout
+                self.stderr = stderr
+
+        def fake_syft_ok(cmd, **_kwargs):
+            out_arg = cmd[cmd.index("-o") + 1]
+            out_path = out_arg.split("=", 1)[1]
+            Path(out_path).write_text(json.dumps(syft_doc), encoding="utf-8")
+            return FakeProc(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            comps, note = runner.generate_repo_sbom_components(tmp, tmp, run_cmd=fake_syft_ok)
+            self.assertEqual(note, "sbom=2")
+            self.assertEqual([c["name"] for c in comps], ["express", "requests"])
+
+            comps_cap, note_cap = runner.generate_repo_sbom_components(tmp, tmp, max_components=1, run_cmd=fake_syft_ok)
+            self.assertEqual(note_cap, "sbom=1")
+            self.assertEqual(len(comps_cap), 1)
+
+            comps_fail, note_fail = runner.generate_repo_sbom_components(
+                tmp, tmp, run_cmd=lambda *_a, **_kw: FakeProc(1, stderr="syft error")
+            )
+            self.assertEqual(comps_fail, [])
+            self.assertTrue(note_fail.startswith("sbom=failed"))
+
+            def raise_missing(*_a, **_kw):
+                raise FileNotFoundError("syft")
+
+            comps_missing, note_missing = runner.generate_repo_sbom_components(tmp, tmp, run_cmd=raise_missing)
+            self.assertEqual(comps_missing, [])
+            self.assertIn("skipped", note_missing)
+
 
 class TestTargetValidators(unittest.TestCase):
     def test_blocks_ssrf_hosts_and_validates_website_urls(self):

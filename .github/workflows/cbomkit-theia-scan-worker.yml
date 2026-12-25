@@ -39,11 +39,13 @@ jobs:
           docker build -f Dockerfile.sonar-crypto -t sonarqube-crypto:local .
           docker pull sonarsource/sonar-scanner-cli:latest
 
-      - name: Install Syft and Trivy for Docker image scanning
+      - name: Install Syft for repo and Docker image SBOM generation
+        if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type != 'website'
+        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Install Trivy for Docker image vulnerability scanning
         if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'docker_image'
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
-          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+        run: curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
 
       - name: Install Python dependencies (repo)
         if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'repo'
