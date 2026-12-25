@@ -9,7 +9,7 @@ on:
 
 env:
   SYFT_VERSION: v1.19.0
-  TRIVY_VERSION: v0.58.2
+  TRIVY_VERSION: v0.77.0
   OSV_SCANNER_VERSION: v1.9.2
   CYCLONEDX_CLI_VERSION: v0.27.2
   OPA_VERSION: v0.70.0
@@ -62,9 +62,28 @@ jobs:
       - name: Install Trivy and Cosign (pinned) for Docker image scanning
         if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'docker_image'
         run: |
-          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin "${TRIVY_VERSION}"
-          curl -sSfL -o /usr/local/bin/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          set -Eeuo pipefail
+
+          TRIVY_VERSION_NUMBER="${TRIVY_VERSION#v}"
+          TRIVY_ASSET="trivy_${TRIVY_VERSION_NUMBER}_Linux-64bit.tar.gz"
+          curl --retry 5 --retry-all-errors --retry-delay 2 --fail-with-body --show-error --location \
+            --output "/tmp/${TRIVY_ASSET}" \
+            "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/${TRIVY_ASSET}"
+          curl --retry 5 --retry-all-errors --retry-delay 2 --fail-with-body --show-error --location \
+            --output /tmp/trivy_checksums.txt \
+            "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/trivy_${TRIVY_VERSION_NUMBER}_checksums.txt"
+          grep "  ${TRIVY_ASSET}$" /tmp/trivy_checksums.txt > /tmp/trivy_sha256.txt
+          cd /tmp
+          sha256sum --check trivy_sha256.txt
+          tar -xzf "${TRIVY_ASSET}" -C /usr/local/bin trivy
+          chmod +x /usr/local/bin/trivy
+
+          curl --retry 5 --retry-all-errors --retry-delay 2 --fail-with-body --show-error --location \
+            --output /usr/local/bin/cosign \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
           chmod +x /usr/local/bin/cosign
+          trivy --version
+          cosign version
 
       - name: Install OSV-Scanner and OPA (pinned) for repo CVE and policy evaluation
         if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'repo'
