@@ -1,5 +1,8 @@
 import datetime
+import json
+import os
 import re
+import subprocess
 
 NOISY_RULE_IDS = {
     "curl-auth-header",
@@ -36,6 +39,11 @@ BROKEN_TOKENS = {
     "md5withrsa",
     "ecdsa-with-sha1",
 }
+
+BROKEN_TOKENS_RE = re.compile(
+    r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in sorted(BROKEN_TOKENS, key=len, reverse=True)) + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
 
 PQC_SAFE_ASYMMETRIC = {
     "ml-kem",
@@ -309,7 +317,7 @@ def classify_pqc_readiness(component: dict) -> tuple[str, str, str, int]:
     combined = " ".join(filter(None, [name, primitive, mode, curve, sig_algo, proto_ver]))
     bits = _extract_bit_size(combined, param_set if param_set is not None else mat_size)
 
-    if mode == "ecb" or any(tok in combined for tok in BROKEN_TOKENS):
+    if mode == "ecb" or BROKEN_TOKENS_RE.search(combined):
         return (
             "broken",
             f"Uses disallowed or cryptographically broken primitive/mode ({component.get('name', name)})",
@@ -448,3 +456,106 @@ def enrich_cbom_pqc_status(cbom: dict) -> tuple[dict, dict[str, int]]:
         comp["properties"] = existing_props
 
     return cbom, counts
+
+
+def validate_cyclonedx_bom(
+    cbom: dict,
+    work_dir: str,
+    *,
+    spec_version: str = "v1_6",
+    run_cmd=subprocess.run,
+) -> tuple[bool, str]:
+    """Validates a CycloneDX BOM using OWASP cyclonedx-cli if installed."""
+    bom_path = os.path.join(work_dir, "validate-bom.cdx.json")
+    try:
+        with open(bom_path, "w", encoding="utf-8") as bf:
+            json.dump(cbom, bf)
+    except Exception as exc:
+        return True, f"cdx-validate=skipped ({str(exc)[:60]})"
+
+    try:
+        res = run_cmd(
+            [
+                "cyclonedx",
+                "validate",
+                "--input-file",
+                bom_path,
+                "--input-version",
+                spec_version,
+                "--fail-on-errors",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        return True, "cdx-validate=skipped (cyclonedx-cli not installed)"
+    except Exception as exc:
+        return True, f"cdx-validate=error ({str(exc)[:60]})"
+
+    if res.returncode == 0:
+        return True, f"cdx-validate=ok ({spec_version})"
+    err = " ".join((res.stderr or res.stdout or "").split())[:120]
+    return False, f"cdx-validate=failed ({err or f'exit {res.returncode}'})"
+
+
+def evaluate_cbom_with_opa(
+    cbom: dict,
+    work_dir: str,
+    *,
+    policy_path: str | None = None,
+    run_cmd=subprocess.run,
+) -> tuple[list[dict], str]:
+    """Evaluates a CycloneDX CBOM against CNCF OPA Rego policies (NIST SP 800-131A / FIPS 203-205)."""
+    resolved_policy = policy_path or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "policies",
+        "pqc_compliance.rego",
+    )
+    if not os.path.exists(resolved_policy):
+        return [], "opa=skipped (policy not found)"
+
+    input_path = os.path.join(work_dir, "opa-input.cdx.json")
+    try:
+        with open(input_path, "w", encoding="utf-8") as inf:
+            json.dump(cbom, inf)
+    except Exception as exc:
+        return [], f"opa=skipped ({str(exc)[:60]})"
+
+    try:
+        res = run_cmd(
+            [
+                "opa",
+                "eval",
+                "--format",
+                "json",
+                "-d",
+                resolved_policy,
+                "-i",
+                input_path,
+                "data.cbom.pqc.violations",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        return [], "opa=skipped (opa not installed)"
+    except Exception as exc:
+        return [], f"opa=error ({str(exc)[:60]})"
+
+    if res.returncode != 0:
+        err = " ".join((res.stderr or res.stdout or "").split())[:80]
+        return [], f"opa=failed ({err or f'exit {res.returncode}'})"
+
+    try:
+        data = json.loads(res.stdout or "{}")
+        expressions = ((data.get("result") or [{}])[0]).get("expressions") or [{}]
+        violations = expressions[0].get("value") or []
+        if not isinstance(violations, list):
+            violations = []
+        return violations, f"opa=ok (violations={len(violations)})"
+    except Exception as exc:
+        return [], f"opa=parse-err ({str(exc)[:60]})"

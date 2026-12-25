@@ -1,8 +1,13 @@
 import datetime
 import http.client
+import json
+import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
+import tempfile
 import urllib.parse
 from typing import Callable
 
@@ -304,6 +309,275 @@ def _default_inspect_tls(
             }
 
 
+def probe_tls_with_testssl(
+    parsed_url: urllib.parse.ParseResult,
+    timeout_sec: int = 45,
+    *,
+    run_cmd=subprocess.run,
+) -> dict | None:
+    """Probes live TLS/PQC/cert posture using testssl.sh JSON output when installed."""
+    if parsed_url.scheme != "https" or not shutil.which("testssl.sh"):
+        return None
+    hostname = parsed_url.hostname or ""
+    port = parsed_url.port or 443
+    if not hostname:
+        return None
+
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        json_path = tf.name
+    try:
+        res = run_cmd(
+            [
+                "testssl.sh",
+                "--quiet",
+                "--fast",
+                "--color",
+                "0",
+                "--jsonfile",
+                json_path,
+                f"{hostname}:{port}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_sec,
+        )
+        if not os.path.exists(json_path) or os.path.getsize(json_path) == 0:
+            return None
+        with open(json_path, encoding="utf-8", errors="replace") as jf:
+            findings = json.load(jf)
+        if not isinstance(findings, list):
+            return None
+        if res.returncode not in (0, 1):
+            return None
+
+        protocol: str | None = None
+        cipher_suite: str | None = None
+        kex_group: str | None = None
+        cert_subject = hostname
+        cert_issuer = ""
+        cert_valid_to: str | None = None
+        cert_expired = False
+        cert_self_signed = False
+        days_left: int | None = None
+
+        for entry in findings:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("id") or "").lower()
+            finding = str(entry.get("finding") or "").strip()
+            severity = str(entry.get("severity") or "").upper()
+            if not finding:
+                continue
+
+            if eid == "tls1_3" and "offered" in finding.lower() and "not offered" not in finding.lower():
+                protocol = "TLSv1.3"
+            elif eid == "tls1_2" and not protocol and "offered" in finding.lower() and "not offered" not in finding.lower():
+                protocol = "TLSv1.2"
+            elif eid == "tls1_1" and not protocol and "offered" in finding.lower() and "not offered" not in finding.lower():
+                protocol = "TLSv1.1"
+            elif eid == "tls1" and not protocol and "offered" in finding.lower() and "not offered" not in finding.lower():
+                protocol = "TLSv1.0"
+            elif eid == "cipher_negotiated" or eid.startswith("cipher-tls1_3"):
+                if not cipher_suite:
+                    cipher_suite = finding.split()[0][:64]
+            elif "mlkem" in finding.lower() or "kyber" in finding.lower():
+                m = re.search(r"(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024|ML-?KEM[-0-9]+|Kyber[0-9]+)", finding, re.IGNORECASE)
+                if m:
+                    kex_group = m.group(1)
+            elif eid == "fs_ecdhe_curves" and not kex_group:
+                kex_group = finding[:64]
+            elif eid == "cert_caissuers" and not cert_issuer:
+                cert_issuer = finding[:120]
+            elif eid == "cert_commonname":
+                cert_subject = finding[:120]
+            elif eid == "cert_notafter":
+                cert_valid_to = finding[:64]
+                if "expired" in finding.lower() or severity in {"CRITICAL", "HIGH"}:
+                    cert_expired = True
+                dm = re.search(r"(-?\d+)\s+day", finding, re.IGNORECASE)
+                if dm:
+                    days_left = int(dm.group(1))
+                    if days_left < 0:
+                        cert_expired = True
+            elif eid == "cert_trust" and "self-signed" in finding.lower():
+                cert_self_signed = True
+
+        cert_dict = (
+            {
+                "subject": cert_subject,
+                "issuer": cert_issuer,
+                **({"validTo": cert_valid_to} if cert_valid_to else {}),
+                **({"daysUntilExpiry": days_left} if days_left is not None else {}),
+                "expired": cert_expired,
+                "selfSigned": cert_self_signed,
+            }
+            if (cert_issuer or cert_valid_to or cert_expired or cert_self_signed)
+            else None
+        )
+        return {
+            "protocol": protocol,
+            "cipherSuite": cipher_suite,
+            "cipherVersion": protocol,
+            "keyExchangeGroup": kex_group,
+            "certificate": cert_dict,
+            "scannerTool": "testssl.sh",
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            os.remove(json_path)
+        except OSError:
+            pass
+
+
+def run_owasp_zap_baseline(
+    target_url: str,
+    timeout_sec: int = 90,
+    *,
+    run_cmd=subprocess.run,
+) -> list[dict]:
+    """Runs OWASP ZAP baseline scan when zap-baseline.py is installed and returns normalized findings."""
+    if not shutil.which("zap-baseline.py"):
+        return []
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        out_path = tf.name
+    try:
+        run_cmd(
+            ["zap-baseline.py", "-t", target_url, "-J", out_path, "-I"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_sec,
+        )
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            return []
+        with open(out_path, encoding="utf-8", errors="replace") as jf:
+            doc = json.load(jf)
+        vulns: list[dict] = []
+        risk_to_sev = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "LOW"}
+        for site in doc.get("site") or []:
+            for alert in site.get("alerts") or []:
+                if not isinstance(alert, dict):
+                    continue
+                plugin_id = str(alert.get("pluginid") or "zap")
+                risk = str(alert.get("riskcode") or "1")
+                vulns.append(
+                    {
+                        "id": f"zap_{plugin_id}",
+                        "title": str(alert.get("name") or alert.get("alert") or "OWASP ZAP Finding")[:160],
+                        "severity": risk_to_sev.get(risk, "LOW"),
+                        "description": re.sub(r"<[^>]+>", "", str(alert.get("desc") or ""))[:400],
+                        "recommendation": re.sub(r"<[^>]+>", "", str(alert.get("solution") or ""))[:300],
+                    }
+                )
+                if len(vulns) >= 30:
+                    return vulns
+        return vulns
+    except Exception:
+        return []
+    finally:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+
+
+_WEBAPPANALYZER_CAT_MAP: dict[int, tuple[str, str]] = {
+    1: ("frameworks", "framework"),   # CMS
+    11: ("frameworks", "framework"),  # Blogs
+    12: ("frameworks", "framework"),  # JavaScript frameworks
+    18: ("frameworks", "framework"),  # Web frameworks
+    22: ("webServers", "web-server"), # Web servers
+    27: ("languages", "language"),    # Programming languages
+    31: ("cloudProviders", "cloud"),  # CDN
+    59: ("frameworks", "framework"),  # JavaScript libraries
+    62: ("cloudProviders", "cloud"),  # PaaS
+    64: ("webServers", "web-server"), # Reverse proxies
+    65: ("cloudProviders", "cloud"),  # Load balancers
+    66: ("frameworks", "framework"),  # UI frameworks
+    88: ("cloudProviders", "cloud"),  # Hosting
+    10: ("systemComponents", "analytics"),
+    41: ("systemComponents", "payment"),
+    69: ("systemComponents", "auth"),
+}
+
+
+def load_webappanalyzer_signatures(json_path: str | None = None) -> dict[str, dict]:
+    """Loads an optional pinned enthec/webappanalyzer technologies JSON file."""
+    path = json_path or os.environ.get("WEBAPPANALYZER_PATH") or ""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("technologies"), dict):
+            return data["technologies"]
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _match_webappanalyzer(
+    buckets: dict[str, dict[str, dict]],
+    html: str,
+    lower_headers: dict[str, str],
+    signatures: dict[str, dict],
+) -> None:
+    if not signatures:
+        return
+    html_sample = (html or "")[:200_000]
+    for tech_name, spec in signatures.items():
+        if not isinstance(spec, dict):
+            continue
+        cats = spec.get("cats") or []
+        bucket, category = "systemComponents", "other"
+        for cid in cats:
+            if isinstance(cid, int) and cid in _WEBAPPANALYZER_CAT_MAP:
+                bucket, category = _WEBAPPANALYZER_CAT_MAP[cid]
+                break
+
+        matched_evidence: str | None = None
+        matched_version: str | None = None
+
+        hdr_rules = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
+        for h_name, pattern_raw in hdr_rules.items():
+            h_val = lower_headers.get(h_name.lower())
+            if not h_val:
+                continue
+            pat_str = str(pattern_raw).split(r"\;")[0]
+            if not pat_str:
+                matched_evidence = f"{h_name} header"
+                break
+            try:
+                m = re.search(pat_str, h_val, re.IGNORECASE)
+                if m:
+                    matched_evidence = f"{h_name} header"
+                    if m.groups():
+                        matched_version = next((g for g in m.groups() if g), None)
+                    break
+            except re.error:
+                continue
+
+        if not matched_evidence and spec.get("html"):
+            html_rules = spec["html"] if isinstance(spec["html"], list) else [spec["html"]]
+            for raw_pat in html_rules[:10]:
+                pat_str = str(raw_pat).split(r"\;")[0]
+                if not pat_str:
+                    continue
+                try:
+                    m = re.search(pat_str, html_sample, re.IGNORECASE)
+                    if m:
+                        matched_evidence = "webappanalyzer HTML"
+                        if m.groups():
+                            matched_version = next((g for g in m.groups() if g), None)
+                        break
+                except re.error:
+                    continue
+
+        if matched_evidence:
+            _add_tech_item(buckets, bucket, tech_name, category, matched_evidence, matched_version)
+
+
 def _default_fetch_page(
     parsed_url: urllib.parse.ParseResult,
     pinned_ip: str,
@@ -519,6 +793,11 @@ def _detect_tech_stack(html: str, headers: dict[str, str], final_url: str = "") 
             if lm:
                 _add_tech_item(buckets, "frameworks", name.capitalize() if name != "chart.js" else "Chart.js", "framework", "script src", lm.group(1))
 
+    # 8. Optional pinned enthec/webappanalyzer JSON ruleset
+    wa_sigs = load_webappanalyzer_signatures()
+    if wa_sigs:
+        _match_webappanalyzer(buckets, html_sample, lower_headers, wa_sigs)
+
     return {k: list(v.values()) for k, v in buckets.items()}
 
 
@@ -637,6 +916,17 @@ def scan_website(
     headers_lower = {k.lower(): v for k, v in (response.get("headers") or {}).items()}
     is_https = current_url.scheme == "https"
     tls_info = inspect_tls(current_url, current_ip, timeout_sec) if is_https else None
+    if is_https and inspect_tls is _default_inspect_tls:
+        testssl_info = probe_tls_with_testssl(current_url)
+        if testssl_info:
+            if tls_info:
+                tls_info = {
+                    **tls_info,
+                    **{k: v for k, v in testssl_info.items() if v is not None},
+                    "certificate": testssl_info.get("certificate") or tls_info.get("certificate"),
+                }
+            else:
+                tls_info = testssl_info
 
     header_checks = _audit_security_headers(headers_lower, is_https) if scan_scope in {"full", "headers_only"} else []
     kex_group = (tls_info or {}).get("keyExchangeGroup") or ""
@@ -787,6 +1077,12 @@ def scan_website(
         components.extend(js_comps)
         existing_names = {str(c.get("name") or "").lower() for c in js_comps}
         components.extend(_tech_stack_to_cbom_components(tech_stack, existing_names))
+
+    if scan_scope == "full" and fetch_page is _default_fetch_page:
+        zap_vulns = run_owasp_zap_baseline(final_url)
+        if zap_vulns:
+            existing_ids = {v.get("id") for v in vulns}
+            vulns.extend(zv for zv in zap_vulns if zv.get("id") not in existing_ids)
 
     cbom = {
         "bomFormat": "CycloneDX",

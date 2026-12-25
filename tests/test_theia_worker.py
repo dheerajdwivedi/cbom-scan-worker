@@ -180,18 +180,50 @@ class TestCbomProcessor(unittest.TestCase):
             any(p["name"] == "pqc:status" and p["value"] == "quantum-safe" for p in enriched["components"][0]["properties"])
         )
 
-    def test_broken_tokens_substring_false_positive_regression(self):
-        # Documents existing substring-matching bug in classify_pqc_readiness ('des' in 'modes', 'idea' in 'ideal')
+    def test_broken_tokens_word_boundary_no_false_positive(self):
         comp = {
             "type": "cryptographic-asset",
-            "name": "AES-256-GCM modes",
+            "name": "AES-256-GCM modes ideal",
             "cryptoProperties": {
                 "assetType": "algorithm",
                 "algorithmProperties": {"primitive": "ae", "parameterSetIdentifier": "256"},
             },
         }
         status, _, _, _ = cbom_processor.classify_pqc_readiness(comp)
-        self.assertEqual(status, "broken")
+        self.assertEqual(status, "quantum-safe")
+
+        des_comp = {
+            "type": "cryptographic-asset",
+            "name": "DES-CBC",
+            "cryptoProperties": {"assetType": "algorithm", "algorithmProperties": {"primitive": "block-cipher"}},
+        }
+        self.assertEqual(cbom_processor.classify_pqc_readiness(des_comp)[0], "broken")
+
+    def test_validate_cyclonedx_bom_and_opa_evaluation(self):
+        class FakeProc:
+            def __init__(self, code=0, stdout="", stderr=""):
+                self.returncode = code
+                self.stdout = stdout
+                self.stderr = stderr
+
+        bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, note = cbom_processor.validate_cyclonedx_bom(bom, tmp, run_cmd=lambda *_a, **_k: FakeProc(0))
+            self.assertTrue(ok)
+            self.assertIn("ok", note)
+
+            ok_fail, note_fail = cbom_processor.validate_cyclonedx_bom(
+                bom, tmp, run_cmd=lambda *_a, **_k: FakeProc(1, stderr="schema error")
+            )
+            self.assertFalse(ok_fail)
+            self.assertIn("failed", note_fail)
+
+            opa_out = json.dumps({"result": [{"expressions": [{"value": [{"id": "opa_broken_md5", "severity": "HIGH"}]}]}]})
+            violations, opa_note = cbom_processor.evaluate_cbom_with_opa(
+                bom, tmp, run_cmd=lambda *_a, **_k: FakeProc(0, stdout=opa_out)
+            )
+            self.assertEqual(len(violations), 1)
+            self.assertIn("violations=1", opa_note)
 
 
 class TestSonarCryptoScanner(unittest.TestCase):
@@ -404,6 +436,105 @@ class TestRunnerHelpersAndContract(unittest.TestCase):
             comps_missing, note_missing = runner.generate_repo_sbom_components(tmp, tmp, run_cmd=raise_missing)
             self.assertEqual(comps_missing, [])
             self.assertIn("skipped", note_missing)
+
+    def test_scan_repo_sbom_vulns_osv_and_trivy_fallback(self):
+        class FakeProc:
+            def __init__(self, code=0, stdout="", stderr=""):
+                self.returncode = code
+                self.stdout = stdout
+                self.stderr = stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sbom_file = Path(tmp, "repo-sbom.cdx.json")
+            sbom_file.write_text('{"bomFormat":"CycloneDX","components":[]}', encoding="utf-8")
+
+            osv_payload = json.dumps(
+                {
+                    "results": [
+                        {
+                            "packages": [
+                                {
+                                    "package": {"name": "lodash", "purl": "pkg:npm/lodash@4.17.20"},
+                                    "vulnerabilities": [
+                                        {
+                                            "id": "GHSA-35jh-r3h4-6jhm",
+                                            "summary": "Command Injection",
+                                            "database_specific": {"severity": "HIGH"},
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            )
+            vulns, note = runner.scan_repo_sbom_vulnerabilities(
+                tmp, sbom_path=str(sbom_file), run_cmd=lambda *_a, **_k: FakeProc(1, stdout=osv_payload)
+            )
+            self.assertEqual(note, "osv=1")
+            self.assertEqual(vulns[0]["id"], "GHSA-35jh-r3h4-6jhm")
+
+            def osv_missing_then_trivy(cmd, **_k):
+                if cmd[0] == "osv-scanner":
+                    raise FileNotFoundError("osv-scanner")
+                return FakeProc(
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "Results": [
+                                {
+                                    "Vulnerabilities": [
+                                        {
+                                            "VulnerabilityID": "CVE-2024-9999",
+                                            "PkgName": "openssl",
+                                            "Severity": "CRITICAL",
+                                            "PkgIdentifier": {"PURL": "pkg:apk/alpine/openssl@3.0.0"},
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ),
+                )
+
+            tvulns, tnote = runner.scan_repo_sbom_vulnerabilities(
+                tmp, sbom_path=str(sbom_file), run_cmd=osv_missing_then_trivy
+            )
+            self.assertEqual(tnote, "trivy-sbom=1")
+            self.assertEqual(tvulns[0]["id"], "CVE-2024-9999")
+
+            sc_out = json.dumps({"score": 8.5, "checks": [{"name": "Pinned-Dependencies", "score": 9}]})
+            sc_data, sc_note = runner.run_openssf_scorecard(
+                "https://github.com/org/repo", run_cmd=lambda *_a, **_k: FakeProc(0, stdout=sc_out)
+            )
+            self.assertEqual(sc_data["score"], 8.5)
+            self.assertEqual(sc_note, "scorecard=8.5")
+
+    def test_verify_docker_image_signature_cosign(self):
+        class FakeProc:
+            def __init__(self, code=0):
+                self.returncode = code
+                self.stdout = ""
+                self.stderr = ""
+
+        ok, note = docker_scanner.verify_docker_image_signature(
+            "ghcr.io/org/app:1.0", run_cmd=lambda *_a, **_k: FakeProc(0)
+        )
+        self.assertTrue(ok)
+        self.assertEqual(note, "cosign=verified")
+
+        ok2, note2 = docker_scanner.verify_docker_image_signature(
+            "ghcr.io/org/app:1.0", run_cmd=lambda *_a, **_k: FakeProc(1)
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(note2, "cosign=unverified")
+
+    def test_workflow_pins_versions_and_caches_trivy_db(self):
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "cbomkit-theia-scan-worker.yml").read_text(encoding="utf-8")
+        for key in ("SYFT_VERSION", "TRIVY_VERSION", "OSV_SCANNER_VERSION", "CYCLONEDX_CLI_VERSION", "OPA_VERSION", "COSIGN_VERSION", "TESTSSL_VERSION"):
+            self.assertIn(key, wf_text)
+        self.assertIn("actions/cache@v4", wf_text)
+        self.assertIn("Install testssl.sh", wf_text)
 
 
 class TestTargetValidators(unittest.TestCase):
@@ -623,6 +754,78 @@ class TestWebsiteScanner(unittest.TestCase):
         # Ensure tech stack items are emitted into CycloneDX components
         comp_names = {c.get("name") for c in res["cbom"]["components"]}
         self.assertTrue({"Cloudflare", "Nginx", "Stripe", "Next.js"}.issubset(comp_names))
+
+    def test_testssl_zap_and_webappanalyzer_adapters(self):
+        import urllib.parse
+
+        class FakeProc:
+            returncode = 0
+
+        # testssl.sh JSON parsing including PQC X25519MLKEM768
+        testssl_json = [
+            {"id": "TLS1_3", "finding": "offered (OK)"},
+            {"id": "cipher_negotiated", "finding": "TLS_AES_256_GCM_SHA384"},
+            {"id": "FS_ECDHE_curves", "finding": "X25519MLKEM768"},
+            {"id": "cert_caIssuers", "finding": "Let's Encrypt"},
+            {"id": "cert_notAfter", "finding": "2027-06-01 (150 days)"},
+        ]
+
+        def fake_testssl(cmd, **_kwargs):
+            out_path = cmd[cmd.index("--jsonfile") + 1]
+            Path(out_path).write_text(json.dumps(testssl_json), encoding="utf-8")
+            return FakeProc()
+
+        with mock.patch("shutil.which", return_value="/usr/local/bin/testssl.sh"):
+            tls_info = website_scanner.probe_tls_with_testssl(
+                urllib.parse.urlparse("https://pqc.example.com"), run_cmd=fake_testssl
+            )
+        self.assertIsNotNone(tls_info)
+        self.assertEqual(tls_info["protocol"], "TLSv1.3")
+        self.assertEqual(tls_info["keyExchangeGroup"], "X25519MLKEM768")
+        self.assertEqual(tls_info["certificate"]["issuer"], "Let's Encrypt")
+        self.assertEqual(tls_info["certificate"]["daysUntilExpiry"], 150)
+
+        # OWASP ZAP baseline JSON parsing
+        zap_json = {
+            "site": [
+                {
+                    "alerts": [
+                        {
+                            "pluginid": "10020",
+                            "name": "Missing Anti-clickjacking Header",
+                            "riskcode": "2",
+                            "desc": "<p>No X-Frame-Options</p>",
+                            "solution": "<p>Set DENY</p>",
+                        }
+                    ]
+                }
+            ]
+        }
+
+        def fake_zap(cmd, **_kwargs):
+            out_path = cmd[cmd.index("-J") + 1]
+            Path(out_path).write_text(json.dumps(zap_json), encoding="utf-8")
+            return FakeProc()
+
+        with mock.patch("shutil.which", return_value="/usr/local/bin/zap-baseline.py"):
+            zap_vulns = website_scanner.run_owasp_zap_baseline("https://pqc.example.com", run_cmd=fake_zap)
+        self.assertEqual(len(zap_vulns), 1)
+        self.assertEqual(zap_vulns[0]["id"], "zap_10020")
+        self.assertEqual(zap_vulns[0]["severity"], "MEDIUM")
+
+        # webappanalyzer JSON loading & matching
+        wa_data = {
+            "FastAPI": {
+                "cats": [18],
+                "headers": {"x-framework": r"FastAPI/([0-9.]+)\;version:\1"},
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            wa_path = Path(tmp, "technologies.json")
+            wa_path.write_text(json.dumps(wa_data), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"WEBAPPANALYZER_PATH": str(wa_path)}):
+                stack = website_scanner._detect_tech_stack("", {"x-framework": "FastAPI/0.115.0"})
+        self.assertTrue(any(i["name"] == "FastAPI" and i.get("version") == "0.115.0" for i in stack["frameworks"]))
 
     def test_flags_weak_tls_expired_cert_and_blocks_ssrf_redirects_and_rebinding(self):
         weak = website_scanner.scan_website(

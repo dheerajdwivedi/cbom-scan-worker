@@ -9,6 +9,7 @@ from scripts.theia_worker.cbom_processor import (
     deduplicate_cbom_components,
     enrich_cbom_pqc_status,
     filter_cbom_report,
+    validate_cyclonedx_bom,
 )
 from scripts.theia_worker.target_validators import validate_docker_image_ref
 
@@ -121,6 +122,30 @@ def build_unified_docker_cbom(
     return cbom, stats
 
 
+def verify_docker_image_signature(
+    image_ref: str,
+    *,
+    run_cmd=subprocess.run,
+) -> tuple[bool, str]:
+    """Verifies OCI image signature via CNCF Sigstore cosign when installed (best-effort)."""
+    try:
+        res = run_cmd(
+            ["cosign", "verify", "--", image_ref],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=45,
+        )
+    except FileNotFoundError:
+        return False, "cosign=skipped (not installed)"
+    except Exception as exc:
+        return False, f"cosign=error ({str(exc)[:60]})"
+
+    if res.returncode == 0:
+        return True, "cosign=verified"
+    return False, "cosign=unverified"
+
+
 def scan_docker_image(
     target_ref: str,
     work_dir: str,
@@ -197,7 +222,15 @@ def scan_docker_image(
         with open(trivy_path, encoding="utf-8") as tf:
             trivy_doc = json.load(tf)
 
-        return build_unified_docker_cbom(validated, syft_doc, trivy_doc)
+        cbom, stats = build_unified_docker_cbom(validated, syft_doc, trivy_doc)
+        sig_verified, sig_note = verify_docker_image_signature(validated, run_cmd=run_cmd)
+        cdx_valid, cdx_note = validate_cyclonedx_bom(cbom, work_dir, run_cmd=run_cmd)
+        meta_props = cbom.setdefault("metadata", {}).setdefault("properties", [])
+        meta_props.append({"name": "cbom:cosignVerified", "value": "true" if sig_verified else "false"})
+        stats["cosign"] = sig_note
+        stats["cdxValidate"] = cdx_note
+        stats["cdxValid"] = cdx_valid
+        return cbom, stats
     finally:
         run_cmd(
             ["docker", "rmi", "-f", "--", validated],

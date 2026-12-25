@@ -13,7 +13,9 @@ import requests
 from scripts.theia_worker.cbom_processor import (
     deduplicate_cbom_components,
     enrich_cbom_pqc_status,
+    evaluate_cbom_with_opa,
     filter_cbom_report,
+    validate_cyclonedx_bom,
 )
 from scripts.theia_worker.docker_scanner import scan_docker_image
 from scripts.theia_worker.website_scanner import scan_website
@@ -134,6 +136,140 @@ def generate_repo_sbom_components(
             break
 
     return kept, f"sbom={len(kept)}"
+
+
+def scan_repo_sbom_vulnerabilities(
+    work_dir: str,
+    *,
+    sbom_path: str | None = None,
+    run_cmd=subprocess.run,
+) -> tuple[list[dict], str]:
+    """Scans a generated repo CycloneDX SBOM using OpenSSF osv-scanner (fallback: trivy sbom)."""
+    target_sbom = sbom_path or os.path.join(work_dir, "repo-sbom.cdx.json")
+    if not os.path.exists(target_sbom):
+        return [], "cve=skipped (no sbom)"
+
+    # 1. Primary: OpenSSF OSV-Scanner
+    try:
+        res = run_cmd(
+            ["osv-scanner", "scan", "--format", "json", "--sbom", target_sbom],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+        # osv-scanner exits 0 (no vulns) or 1 (vulns found)
+        if res.returncode in (0, 1) and (res.stdout or "").strip():
+            doc = json.loads(res.stdout)
+            vulns: list[dict] = []
+            seen: set[tuple[str, str]] = set()
+            for result in doc.get("results") or []:
+                for pkg_entry in result.get("packages") or []:
+                    pkg = pkg_entry.get("package") or {}
+                    pkg_name = str(pkg.get("name") or "unknown")
+                    purl = str(pkg.get("purl") or "")
+                    for v in pkg_entry.get("vulnerabilities") or []:
+                        vid = str(v.get("id") or "UNKNOWN")
+                        key = (vid, purl or pkg_name)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        sev = "medium"
+                        db_sev = str((v.get("database_specific") or {}).get("severity") or "").lower()
+                        if db_sev in {"critical", "high", "medium", "low"}:
+                            sev = db_sev
+                        vulns.append(
+                            {
+                                "id": vid,
+                                "source": {"name": "OpenSSF OSV-Scanner"},
+                                "ratings": [{"severity": sev, "method": "CVSSv3"}],
+                                "description": str(v.get("summary") or v.get("details") or vid)[:500],
+                                "recommendation": f"Upgrade {pkg_name} to a patched release.",
+                                "affects": [{"ref": purl or pkg_name}],
+                            }
+                        )
+            return vulns, f"osv={len(vulns)}"
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+    # 2. Fallback: CNCF Trivy sbom mode
+    try:
+        res = run_cmd(
+            ["trivy", "sbom", "--format", "json", "--quiet", target_sbom],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode == 0 and (res.stdout or "").strip():
+            doc = json.loads(res.stdout)
+            vulns = []
+            for result in doc.get("Results") or []:
+                for v in result.get("Vulnerabilities") or []:
+                    vid = str(v.get("VulnerabilityID") or "UNKNOWN")
+                    pkg_name = str(v.get("PkgName") or "unknown")
+                    fixed = v.get("FixedVersion")
+                    purl = ((v.get("PkgIdentifier") or {}).get("PURL")) if isinstance(v.get("PkgIdentifier"), dict) else None
+                    vulns.append(
+                        {
+                            "id": vid,
+                            "source": {"name": "Trivy"},
+                            "ratings": [{"severity": str(v.get("Severity") or "LOW").lower(), "method": "CVSSv3"}],
+                            "description": str(v.get("Title") or v.get("Description") or vid)[:500],
+                            "recommendation": f"Upgrade {pkg_name} to {fixed}" if fixed else "Review package advisory",
+                            "affects": [{"ref": str(purl)}] if purl else [],
+                        }
+                    )
+            return vulns, f"trivy-sbom={len(vulns)}"
+    except FileNotFoundError:
+        return [], "cve=skipped (osv-scanner/trivy not installed)"
+    except Exception as exc:
+        return [], f"cve=error ({redact(str(exc), '')[:60]})"
+
+    return [], "cve=skipped"
+
+
+def run_openssf_scorecard(
+    repo_url: str,
+    gh_token: str = "",
+    *,
+    run_cmd=subprocess.run,
+) -> tuple[dict | None, str]:
+    """Runs OpenSSF Scorecard against a GitHub repository when installed."""
+    if "github.com" not in (repo_url or "").lower():
+        return None, "scorecard=skipped (non-github)"
+    env = {**os.environ}
+    if gh_token:
+        env["GITHUB_AUTH_TOKEN"] = gh_token
+    try:
+        res = run_cmd(
+            ["scorecard", f"--repo={repo_url}", "--format=json"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=90,
+        )
+    except FileNotFoundError:
+        return None, "scorecard=skipped (not installed)"
+    except Exception as exc:
+        return None, f"scorecard=error ({redact(str(exc), gh_token)[:60]})"
+
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return None, "scorecard=skipped"
+    try:
+        doc = json.loads(res.stdout)
+        score = doc.get("score")
+        checks = [
+            {"name": c.get("name"), "score": c.get("score")}
+            for c in (doc.get("checks") or [])[:20]
+            if isinstance(c, dict)
+        ]
+        return {"score": score, "checks": checks}, f"scorecard={score}"
+    except Exception:
+        return None, "scorecard=parse-err"
 
 
 def ensure_target_runtime(target_type: str, *, run_cmd=subprocess.run) -> None:
@@ -550,15 +686,33 @@ def main() -> None:
                 if sbom_components:
                     cbom_report["components"].extend(sbom_components)
 
+                sbom_vulns, cve_note = scan_repo_sbom_vulnerabilities(work_dir)
+                if sbom_vulns:
+                    cbom_report.setdefault("vulnerabilities", []).extend(sbom_vulns)
+
+                scorecard_data, scorecard_note = run_openssf_scorecard(repo_url, gh_token)
+                if scorecard_data:
+                    meta_props = cbom_report.setdefault("metadata", {}).setdefault("properties", [])
+                    if scorecard_data.get("score") is not None:
+                        meta_props.append({"name": "openssf:scorecardScore", "value": str(scorecard_data["score"])})
+
                 cbom_report, filtered_count = filter_cbom_report(cbom_report)
                 cbom_report, merged_count = deduplicate_cbom_components(cbom_report)
                 cbom_report, pqc_counts = enrich_cbom_pqc_status(cbom_report)
+
+                opa_violations, opa_note = evaluate_cbom_with_opa(cbom_report, work_dir)
+                if opa_violations:
+                    meta_props = cbom_report.setdefault("metadata", {}).setdefault("properties", [])
+                    meta_props.append({"name": "opa:pqcViolations", "value": str(len(opa_violations))})
+
+                cdx_valid, cdx_note = validate_cyclonedx_bom(cbom_report, work_dir)
 
                 components_count = len(cbom_report.get("components", []))
                 log(
                     f"Scan complete for {repo_name}: "
                     f"components={components_count} "
-                    f"({sonar_note}, ast={len(ast_components)}, {sbom_note}, filtered={filtered_count}, deduped={merged_count}, "
+                    f"({sonar_note}, ast={len(ast_components)}, {sbom_note}, {cve_note}, {scorecard_note}, {opa_note}, {cdx_note}, "
+                    f"filtered={filtered_count}, deduped={merged_count}, "
                     f"safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']})"
                 )
 
@@ -585,7 +739,7 @@ def main() -> None:
                     effective_branch,
                     pickup_time,
                     "SUCCESS",
-                    f"components={components_count}, {sonar_note}, ast={len(ast_components)}, {sbom_note}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
+                    f"components={components_count}, {sonar_note}, ast={len(ast_components)}, {sbom_note}, {cve_note}, {cdx_note}, safe={pqc_counts['quantum-safe']}, vuln={pqc_counts['quantum-vulnerable']}, broken={pqc_counts['broken']}",
                 )
 
             except Exception as exc:
