@@ -54,7 +54,7 @@ jobs:
 
       - name: Cache Trivy vulnerability DB
         if: steps.queue-check.outputs.has_jobs == 'true' && steps.queue-check.outputs.target_type == 'docker_image'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/trivy
           key: trivy-db-${{ runner.os }}-${{ env.TRIVY_VERSION }}
